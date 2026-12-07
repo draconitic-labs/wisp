@@ -2,6 +2,7 @@
 
 pub mod chrome;
 pub mod controls;
+pub mod drag;
 pub mod icon;
 pub mod layout;
 pub mod media;
@@ -15,6 +16,7 @@ use std::borrow::Cow;
 
 pub use chrome::{DragArea, WindowControls, title_bar};
 pub use controls::{Button, Progress, Slider, Spinner, Toggle, Variant};
+pub use drag::{DragSource, DropTarget};
 pub use icon::{Icon, IconKind};
 pub use layout::{Align, Axis, Container, Divider, Flex, Justify, Spacer, Stack};
 pub use media::{Canvas, Fit, ImageView};
@@ -170,6 +172,16 @@ pub fn icon(kind: IconKind) -> Icon {
 
 pub fn canvas(draw: impl Fn(&mut crate::ui::PaintCx, crate::geom::Size) + 'static) -> Canvas {
     Canvas::new(draw)
+}
+
+/// A place to drop files or text: `drop_target(content).on_drop(Msg::Dropped)`.
+pub fn drop_target<M>(child: impl Into<Element<M>>) -> DropTarget<M> {
+    DropTarget::new(child.into())
+}
+
+/// Content that can be dragged out, carrying `data`.
+pub fn drag_source<M>(data: crate::event::DragData, child: impl Into<Element<M>>) -> DragSource<M> {
+    DragSource::new(data, child.into())
 }
 
 /// Build a `Vec<Element<M>>` from mixed widgets: `children![text("a"), button("b")]`.

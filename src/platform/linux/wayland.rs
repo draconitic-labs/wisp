@@ -8,9 +8,10 @@
 //! `wp_viewporter`, and `wp_cursor_shape_manager_v1`.
 
 use super::cursor;
+use super::dnd;
 use super::keys::{self, Keymap, ModState};
 use super::sys::{self, Mmap, POLLIN, POLLOUT, PollFd};
-use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions, clip_surrounding};
 use crate::render::merge_rects;
@@ -213,6 +214,8 @@ enum Obj {
     DataDevice,
     DataSource,
     DataOffer,
+    /// The source of a drag this app started.
+    DragSource,
     TextInput,
     /// Objects with no events we care about (pools, regions, viewports, cursor buffers).
     Quiet,
@@ -228,11 +231,24 @@ struct Globals {
     wm_base: Option<u32>,
     seat: Option<(u32, u32)>,
     data_manager: Option<u32>,
+    data_manager_v: u32,
     decoration: Option<u32>,
     fractional: Option<u32>,
     viewporter: Option<u32>,
     cursor_shape: Option<u32>,
     text_input_manager: Option<u32>,
+}
+
+/// A drag over one of the app's windows.
+struct DragIn {
+    offer: u32,
+    /// The serial of `enter`, which `accept` repeats.
+    serial: u32,
+    win: Handle,
+    pos: Point,
+    /// What it will deliver and the type to ask for (none usable: refused).
+    choice: Option<(DragKind, &'static str)>,
+    accepted: bool,
 }
 
 /// Input method changes waiting for `zwp_text_input_v3.done`.
@@ -349,6 +365,12 @@ pub struct Wayland {
     offer_mimes: HashMap<u32, Vec<String>>,
     own_source: Option<u32>,
     own_text: Arc<str>,
+    // Drag and drop.
+    /// The serial of the last button press, which starting a drag needs.
+    press_serial: u32,
+    drag_in: Option<DragIn>,
+    /// The app's own drag: its source, window and data.
+    drag_out: Option<(u32, Handle, Arc<DragData>)>,
     // Cursors for compositors without cursor-shape-v1.
     cursor_surface: Option<u32>,
     cursor_cache: HashMap<(Cursor, i32), Option<CursorBuf>>,
@@ -367,7 +389,7 @@ pub struct Wayland {
 }
 
 /// Plain-text clipboard types, most preferred first.
-const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+use dnd::TEXT_MIMES;
 /// Logical pixels scrolled per wheel notch.
 const WHEEL_STEP: f32 = 48.0;
 const ARGB8888: u32 = 0;
@@ -449,6 +471,9 @@ impl Wayland {
             offer_mimes: HashMap::new(),
             own_source: None,
             own_text: Arc::from(""),
+            press_serial: 0,
+            drag_in: None,
+            drag_out: None,
             cursor_surface: None,
             cursor_cache: HashMap::new(),
             text_input: None,
@@ -543,6 +568,49 @@ impl Wayland {
         let r = self.registry;
         self.conn.send(r, 0, &[Arg::U(name), Arg::S(iface), Arg::U(version), Arg::U(id)]);
         id
+    }
+
+    /// The drag over a window left it, or another began.
+    fn drag_gone(&mut self) {
+        if let Some(d) = self.drag_in.take() {
+            if d.choice.is_some() {
+                self.events.push(PlatformEvent::DragLeave(d.win));
+            }
+            self.offer_mimes.remove(&d.offer);
+            self.destroy(d.offer, 2);
+        }
+    }
+
+    /// Read what was dropped and hand it to the window.
+    fn drop_in(&mut self) {
+        let Some(d) = self.drag_in.take() else { return };
+        let data = match d.choice.filter(|_| d.accepted) {
+            // The app's own drag (only it can be under way while the app
+            // drags): no pipe to itself, which it could not answer.
+            Some(_) if self.drag_out.is_some() => self.drag_out.as_ref().map(|o| (*o.2).clone()),
+            Some((_, mime)) => self.receive(d.offer, mime).map(|b| dnd::decode(mime, &b)),
+            None => None,
+        };
+        if d.accepted && self.g.data_manager_v >= 3 {
+            self.conn.send(d.offer, 3, &[]);
+        }
+        self.offer_mimes.remove(&d.offer);
+        self.destroy(d.offer, 2);
+        let _ = self.conn.flush();
+        match data {
+            Some(data) => self.events.push(PlatformEvent::Drop(d.win, d.pos, data)),
+            None if d.choice.is_some() => self.events.push(PlatformEvent::DragLeave(d.win)),
+            None => {}
+        }
+    }
+
+    /// An offer's data of type `mime`, read through a pipe.
+    fn receive(&mut self, offer: u32, mime: &str) -> Option<Vec<u8>> {
+        let (r, w) = sys::pipe().ok()?;
+        self.conn.send(offer, 1, &[Arg::S(mime), Arg::Fd(w.as_fd())]);
+        self.conn.flush().ok()?;
+        drop(w);
+        sys::read_all_timeout(&r, Duration::from_secs(2), 64 << 20).ok()
     }
 
     fn win_by_surface(&self, s: u32) -> Option<Handle> {
@@ -655,13 +723,39 @@ impl Wayland {
                 self.offer_mimes.insert(offer, Vec::new());
             }
             (Obj::DataDevice, 1) => {
-                // Drag-and-drop enter: drops are not accepted, release the offer.
-                let (_serial, _surface, _x, _y, offer) = (r.u(), r.u(), r.u(), r.u(), r.u());
-                if offer != 0 && Some(offer) != self.selection_offer {
-                    self.offer_mimes.remove(&offer);
-                    self.destroy(offer, 2);
+                let (serial, surface, x, y, offer) = (r.u(), r.u(), r.f(), r.f(), r.u());
+                self.drag_gone();
+                let win = self.win_by_surface(surface);
+                let Some(win) = win.filter(|_| offer != 0) else {
+                    if offer != 0 {
+                        self.offer_mimes.remove(&offer);
+                        self.destroy(offer, 2);
+                    }
+                    return Ok(());
+                };
+                let choice = self.offer_mimes.get(&offer).and_then(|m| dnd::choose(m));
+                if self.g.data_manager_v >= 3 {
+                    // Copy or move, preferring copy.
+                    self.conn.send(offer, 4, &[Arg::U(1 | 2), Arg::U(1)]);
+                }
+                let pos = Point::new(x, y);
+                self.drag_in = Some(DragIn { offer, serial, win, pos, choice, accepted: false });
+                match choice {
+                    Some((kind, _)) => self.events.push(PlatformEvent::DragOver(win, pos, kind)),
+                    None => self.conn.send(offer, 0, &[Arg::U(serial), Arg::U(0)]),
                 }
             }
+            (Obj::DataDevice, 2) => self.drag_gone(),
+            (Obj::DataDevice, 3) => {
+                let (_time, x, y) = (r.u(), r.f(), r.f());
+                if let Some(d) = &mut self.drag_in {
+                    d.pos = Point::new(x, y);
+                    if let Some((kind, _)) = d.choice {
+                        self.events.push(PlatformEvent::DragOver(d.win, d.pos, kind));
+                    }
+                }
+            }
+            (Obj::DataDevice, 4) => self.drop_in(),
             (Obj::DataDevice, 5) => {
                 let offer = r.u();
                 if let Some(old) = self.selection_offer.take() {
@@ -695,6 +789,23 @@ impl Wayland {
                 }
                 self.destroy(id, 1);
             }
+            (Obj::DragSource, 1) => {
+                let mime = r.s();
+                if let (Some(fd), Some((_, _, data))) = (self.conn.in_fds.pop_front(), &self.drag_out) {
+                    let bytes = dnd::encode(data, &mime);
+                    std::thread::spawn(move || {
+                        let _ = sys::set_nonblocking(&fd, false);
+                        let _ = File::from(fd).write_all(&bytes);
+                    });
+                }
+            }
+            // Cancelled (no target took it), or finished.
+            (Obj::DragSource, 2 | 4) => {
+                if let Some((src, h, _)) = self.drag_out.take_if(|d| d.0 == id) {
+                    self.events.push(PlatformEvent::DragEnded(h, op == 4));
+                    self.destroy(src, 1);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -717,6 +828,7 @@ impl Wayland {
             }
             "wl_data_device_manager" if self.g.data_manager.is_none() => {
                 self.g.data_manager = Some(self.bind(name, iface, ver.min(3), Obj::Global));
+                self.g.data_manager_v = ver.min(3);
             }
             "zxdg_decoration_manager_v1" => self.g.decoration = Some(self.bind(name, iface, 1, Obj::Global)),
             "wp_fractional_scale_manager_v1" => self.g.fractional = Some(self.bind(name, iface, 1, Obj::Global)),
@@ -841,6 +953,9 @@ impl Wayland {
             3 => {
                 let (serial, _time, button, state) = (r.u(), r.u(), r.u(), r.u());
                 self.last_serial = serial;
+                if state == 1 {
+                    self.press_serial = serial;
+                }
                 let b = match button {
                     0x110 => MouseButton::Left,
                     0x111 => MouseButton::Right,
@@ -1313,6 +1428,9 @@ impl Backend for Wayland {
             self.kb_focus = None;
             self.repeat = None;
         }
+        if self.drag_in.as_ref().is_some_and(|d| d.win == h) {
+            self.drag_gone();
+        }
         self.ime_want.remove(&h);
         if self.ti_focus == Some(h) {
             self.ti_focus = None;
@@ -1485,6 +1603,36 @@ impl Backend for Wayland {
             self.ti_sync();
         }
     }
+
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        let Some(d) = self.drag_in.as_mut().filter(|d| d.win == w && d.accepted != accept) else { return };
+        let Some((_, mime)) = d.choice else { return };
+        d.accepted = accept;
+        let (offer, serial) = (d.offer, d.serial);
+        // A null type refuses.
+        self.conn.send(offer, 0, &[Arg::U(serial), if accept { Arg::S(mime) } else { Arg::U(0) }]);
+        let _ = self.conn.flush();
+    }
+
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        let (Some(m), Some(dd)) = (self.g.data_manager, self.data_device) else { return };
+        let Some(surface) = self.wins.get(&w).map(|x| x.surface) else { return };
+        if let Some((old, ..)) = self.drag_out.take() {
+            self.destroy(old, 1);
+        }
+        let src = self.new_id(Obj::DragSource);
+        self.conn.send(m, 0, &[Arg::U(src)]);
+        for mime in dnd::offered(&data) {
+            self.conn.send(src, 0, &[Arg::S(mime)]);
+        }
+        if self.g.data_manager_v >= 3 {
+            self.conn.send(src, 2, &[Arg::U(1)]); // copy
+        }
+        // No drag icon: the compositor shows the pointer.
+        self.conn.send(dd, 0, &[Arg::U(src), Arg::U(surface), Arg::U(0), Arg::U(self.press_serial)]);
+        self.drag_out = Some((src, w, Arc::new(data)));
+        let _ = self.conn.flush();
+    }
     fn clipboard_get(&mut self) -> Option<String> {
         if self.own_source.is_some() {
             return Some(self.own_text.to_string());
@@ -1492,11 +1640,7 @@ impl Backend for Wayland {
         let offer = self.selection_offer?;
         let mimes = self.offer_mimes.get(&offer)?;
         let mime = *TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))?;
-        let (r, w) = sys::pipe().ok()?;
-        self.conn.send(offer, 1, &[Arg::S(mime), Arg::Fd(w.as_fd())]);
-        self.conn.flush().ok()?;
-        drop(w);
-        let data = sys::read_all_timeout(&r, Duration::from_secs(2), 64 << 20).ok()?;
+        let data = self.receive(offer, mime)?;
         Some(String::from_utf8_lossy(&data).into_owned())
     }
 }

@@ -5,7 +5,7 @@
 //! timer, or a message from another thread arrives; nothing runs while the
 //! app is idle (no polling, no periodic ticks).
 
-use crate::event::{Cursor, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::platform::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
 use crate::render::Renderer;
@@ -400,6 +400,9 @@ impl<A: App> Core<A> {
         if let Some(t) = w.tree.requests.clipboard_set.take() {
             backend.clipboard_set(t);
         }
+        if let Some((_, data)) = w.tree.requests.drag.take() {
+            backend.start_drag(w.handle, data);
+        }
         let reqs = std::mem::take(&mut w.tree.requests.window);
         let (id, handle) = (w.id, w.handle);
         for r in reqs {
@@ -470,6 +473,33 @@ impl<A: App> Core<A> {
                     let mut clip = BackendClipboard(backend);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.access_action(id, action, &mut env)
+                };
+                self.route_messages(i, backend);
+                self.update_app(msgs);
+            }
+            PlatformEvent::DragOver(h, pos, kind) => {
+                let Some(i) = self.win_by_handle(h) else { return };
+                let (msgs, accept) = {
+                    let w = &mut self.wins[i];
+                    let mut clip = BackendClipboard(backend);
+                    let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                    w.tree.drag_over(pos, kind, &mut env)
+                };
+                backend.drag_status(h, accept);
+                self.route_messages(i, backend);
+                self.update_app(msgs);
+            }
+            PlatformEvent::DragLeave(h) | PlatformEvent::Drop(h, ..) | PlatformEvent::DragEnded(h, _) => {
+                let Some(i) = self.win_by_handle(h) else { return };
+                let msgs = {
+                    let w = &mut self.wins[i];
+                    let mut clip = BackendClipboard(backend);
+                    let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                    match ev {
+                        PlatformEvent::Drop(_, pos, data) => w.tree.drop_data(pos, data, &mut env),
+                        PlatformEvent::DragEnded(_, accepted) => w.tree.drag_ended(accepted, &mut env),
+                        _ => w.tree.drag_leave(&mut env),
+                    }
                 };
                 self.route_messages(i, backend);
                 self.update_app(msgs);
@@ -722,6 +752,35 @@ impl<A: App> Headless<A> {
     /// Act as an input method would on the focused text field.
     pub fn ime(&mut self, w: WindowId, ev: ImeEvent) {
         self.inject(w, |h| PlatformEvent::Ime(h, ev));
+    }
+
+    /// A drag from elsewhere moved to `pos`; returns whether a widget there
+    /// takes it.
+    pub fn drag_over(&mut self, w: WindowId, pos: Point, kind: DragKind) -> bool {
+        self.inject(w, |h| PlatformEvent::DragOver(h, pos, kind));
+        self.handle(w).is_some_and(|h| self.backend.drag_accepted.get(&h) == Some(&true))
+    }
+
+    pub fn drag_leave(&mut self, w: WindowId) {
+        self.inject(w, PlatformEvent::DragLeave);
+    }
+
+    /// Drop data where the last `drag_over` was.
+    pub fn drop_data(&mut self, w: WindowId, pos: Point, data: DragData) {
+        self.inject(w, |h| PlatformEvent::Drop(h, pos, data));
+    }
+
+    /// The drag a widget in this window started, if any.
+    pub fn dragging(&self, w: WindowId) -> Option<DragData> {
+        self.handle(w).and_then(|h| self.backend.drags.get(&h).cloned())
+    }
+
+    /// End the drag a widget started, as a target would.
+    pub fn end_drag(&mut self, w: WindowId, accepted: bool) {
+        if let Some(h) = self.handle(w) {
+            self.backend.drags.remove(&h);
+        }
+        self.inject(w, |h| PlatformEvent::DragEnded(h, accepted));
     }
 
     /// What the input method was last told about a window's focused field.

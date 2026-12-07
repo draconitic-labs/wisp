@@ -4,6 +4,7 @@
 pub(crate) mod atspi;
 mod ibus;
 pub(crate) mod cursor;
+mod dnd;
 pub mod dbus;
 pub(crate) mod keys;
 pub(crate) mod sys;
@@ -11,7 +12,7 @@ pub mod wayland;
 pub mod x11;
 
 use super::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
-use crate::event::{Cursor, ImeState};
+use crate::event::{Cursor, DragData, ImeState};
 use crate::geom::IRect;
 use crate::render::raster::Target;
 use crate::ui::WindowRequest;
@@ -89,6 +90,12 @@ impl Backend for Linux {
     }
     fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {
         self.display.set_ime(w, state);
+    }
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        self.display.drag_status(w, accept);
+    }
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        self.display.start_drag(w, data);
     }
 }
 

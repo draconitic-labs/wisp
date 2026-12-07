@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - name: Clippy
+        run: cargo clippy --lib --tests -- -D warnings
+      - name: Tests
+        run: cargo test --lib --tests
+      - name: Backend probe
+        run: bash ci/macos.sh
+      - name: Keep the probe's log and screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-probe
+          path: |
+            probe.log
+            shots/

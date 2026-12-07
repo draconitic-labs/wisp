@@ -55,10 +55,12 @@ public static class WispUia
         return s;
     }
 
-    /// The first element under the window that matches.
+    /// The first of wisp's elements under the window that matches, not
+    /// the title bar's (which has a Close button too).
     static AutomationElement Find(AutomationElement win, ControlType type, Func<AutomationElement, bool> pick)
     {
-        foreach (AutomationElement e in win.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, type))) {
+        var mine = new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, type), new PropertyCondition(AutomationElement.FrameworkIdProperty, "wisp"));
+        foreach (AutomationElement e in win.FindAll(TreeScope.Descendants, mine)) {
             if (pick(e)) return e;
         }
         return null;
@@ -157,7 +159,6 @@ public static class WispUia
         Check("heading is text", heading != null, "missing");
         var add = Find(win, ControlType.Button, e => e.Current.Name == "Add (0)");
         Check("button named by its text", add != null, "missing");
-        Check("the framework is wisp", add != null && add.Current.FrameworkId == "wisp", add == null ? "" : add.Current.FrameworkId);
         var check = Find(win, ControlType.CheckBox, e => e.Current.Name == "Notify me");
         var toggle = (TogglePattern)Pattern(check, TogglePattern.Pattern);
         Check("check box, off", toggle != null && toggle.Current.ToggleState == ToggleState.Off, "missing or not toggleable");
@@ -195,7 +196,8 @@ public static class WispUia
         Check("its name change is an event", heard("AutomationElementIdentifiers.NameProperty Add (1)"), "not heard");
         toggle.Toggle();
         Check("toggle the check box", Soon(() => toggle.Current.ToggleState == ToggleState.On), toggle.Current.ToggleState.ToString());
-        Check("its state change is an event", heard("ToggleStateProperty On"), "not heard");
+        // The new state arrives as its number: On is 1.
+        Check("its state change is an event", heard("ToggleStateProperty 1"), "not heard");
         range.SetValue(6.6);
         Check("set the slider; it snaps to its step", Soon(() => range.Current.Value == 7), range.Current.Value.ToString());
         Check("its value change is an event", heard("RangeValuePatternIdentifiers.ValueProperty 7"), "not heard");

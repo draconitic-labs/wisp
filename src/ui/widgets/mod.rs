@@ -41,6 +41,9 @@ pub trait ElementExt<M>: Sized {
     fn fill_height(self) -> Element<M> {
         self.el().fill_height()
     }
+    fn size_px(self, w: f32, h: f32) -> Element<M> {
+        self.el().size_px(w, h)
+    }
     fn key(self, k: impl std::hash::Hash) -> Element<M> {
         self.el().key(k)
     }

@@ -485,6 +485,13 @@ pub fn client_rect(h: HWND) -> RECT {
     r
 }
 
+pub fn client_to_screen(h: HWND, p: POINT) -> POINT {
+    let mut p = p;
+    // SAFETY: `p` is a live POINT for the call to update.
+    unsafe { ClientToScreen(h, &mut p) };
+    p
+}
+
 pub fn screen_to_client(h: HWND, p: POINT) -> POINT {
     let mut p = p;
     // SAFETY: `p` is a live POINT for the call to update.

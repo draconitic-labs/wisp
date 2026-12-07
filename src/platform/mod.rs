@@ -1,10 +1,13 @@
 //! The narrow interface between the runtime and an operating system's
 //! windowing system. Each backend speaks its protocol directly (Wayland and
-//! X11 wire protocols over Unix sockets), with no C windowing libraries.
+//! X11 wire protocols over Unix sockets, Win32 through the system's DLLs),
+//! with no C windowing libraries.
 
 pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(windows)]
+pub mod windows;
 
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent};
 use crate::geom::{IRect, Point, Size};
@@ -167,7 +170,11 @@ pub fn default_backend() -> std::io::Result<Box<dyn Backend>> {
     {
         linux::open()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::open()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "wisp: no native backend for this OS yet"))
     }

@@ -5,7 +5,7 @@
 //! timer, or a message from another thread arrives; nothing runs while the
 //! app is idle (no polling, no periodic ticks).
 
-use crate::event::{Cursor, KeyEvent, PointerEvent, PointerKind};
+use crate::event::{Cursor, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::platform::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
 use crate::render::Renderer;
@@ -143,6 +143,8 @@ struct Win<M> {
     cursor: Cursor,
     /// Painted since assistive technology last saw the window.
     access_stale: bool,
+    /// What the backend was last told for the input method.
+    ime_sent: Option<ImeState>,
 }
 
 struct BackendClipboard<'a>(&'a mut dyn Backend);
@@ -221,6 +223,7 @@ impl<A: App> Core<A> {
             full_redraw: true,
             cursor: Cursor::Default,
             access_stale: true,
+            ime_sent: None,
         });
         Ok(())
     }
@@ -380,6 +383,16 @@ impl<A: App> Core<A> {
                 }
             }
         }
+        // The input method follows the focused text field.
+        for w in &mut self.wins {
+            if !w.tree.needs_layout {
+                let ime = w.tree.ime_state();
+                if ime != w.ime_sent {
+                    backend.set_ime(w.handle, ime.clone());
+                    w.ime_sent = ime;
+                }
+            }
+        }
     }
 
     fn route_messages(&mut self, i: usize, backend: &mut dyn Backend) {
@@ -457,6 +470,17 @@ impl<A: App> Core<A> {
                     let mut clip = BackendClipboard(backend);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.access_action(id, action, &mut env)
+                };
+                self.route_messages(i, backend);
+                self.update_app(msgs);
+            }
+            PlatformEvent::Ime(h, ev) => {
+                let Some(i) = self.win_by_handle(h) else { return };
+                let msgs = {
+                    let w = &mut self.wins[i];
+                    let mut clip = BackendClipboard(backend);
+                    let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                    w.tree.ime(ev, &mut env)
                 };
                 self.route_messages(i, backend);
                 self.update_app(msgs);
@@ -693,6 +717,16 @@ impl<A: App> Headless<A> {
     /// What assistive technology sees of a window now.
     pub fn access_tree(&self, w: WindowId) -> Option<AccessTree> {
         self.core.wins.iter().find(|x| x.id == w).map(|x| x.tree.access_tree(&x.title))
+    }
+
+    /// Act as an input method would on the focused text field.
+    pub fn ime(&mut self, w: WindowId, ev: ImeEvent) {
+        self.inject(w, |h| PlatformEvent::Ime(h, ev));
+    }
+
+    /// What the input method was last told about a window's focused field.
+    pub fn ime_state(&self, w: WindowId) -> Option<ImeState> {
+        self.handle(w).and_then(|h| self.backend.ime.get(&h).cloned())
     }
 
     /// Act as assistive technology would: press, focus, set a value.

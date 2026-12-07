@@ -2,6 +2,7 @@
 //! AT-SPI accessibility bridge.
 
 pub(crate) mod atspi;
+mod ibus;
 pub(crate) mod cursor;
 pub mod dbus;
 pub(crate) mod keys;
@@ -10,7 +11,7 @@ pub mod wayland;
 pub mod x11;
 
 use super::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
-use crate::event::Cursor;
+use crate::event::{Cursor, ImeState};
 use crate::geom::IRect;
 use crate::render::raster::Target;
 use crate::ui::WindowRequest;
@@ -85,6 +86,9 @@ impl Backend for Linux {
         if let Some(b) = &self.bridge {
             b.update(w, Some(tree));
         }
+    }
+    fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {
+        self.display.set_ime(w, state);
     }
 }
 

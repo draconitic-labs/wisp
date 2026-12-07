@@ -99,6 +99,42 @@ pub enum Event {
     /// A request from assistive technology (a screen reader pressing a
     /// button, setting a slider). `Focus` is handled by the tree.
     Access(crate::ui::access::AccessAction),
+    /// Text from an input method, for the focused widget.
+    Ime(ImeEvent),
+}
+
+/// What an input method (for Chinese, Japanese, Korean and other languages
+/// typed by composing) does to the focused text. Offsets are bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImeEvent {
+    /// Replace the text being composed, shown at the caret but not yet part
+    /// of the value; empty ends composing. `cursor` is a range within it
+    /// (`None` hides the caret).
+    Preedit { text: String, cursor: Option<(usize, usize)> },
+    /// Insert finished text at the caret, replacing any selection.
+    Commit(String),
+    /// Delete this many bytes before the selection and after it.
+    DeleteSurrounding { before: usize, after: usize },
+}
+
+/// What an input method is told about the focused text field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImeState {
+    /// The field; moving to another field restarts the input method.
+    pub id: crate::ui::WidgetId,
+    /// The caret, in window coordinates (logical pixels), for placing the
+    /// input method's candidate window.
+    pub caret: crate::geom::Rect,
+    /// The field's text (empty for a password), and the caret and the
+    /// other end of the selection in it, in bytes.
+    pub surrounding: String,
+    pub cursor: usize,
+    pub anchor: usize,
+    pub password: bool,
+    pub multiline: bool,
+    /// Changes when the field ends composing itself (a click, losing
+    /// focus), so the input method drops what it was composing.
+    pub serial: u32,
 }
 
 /// Mouse cursor shapes a widget can ask for.

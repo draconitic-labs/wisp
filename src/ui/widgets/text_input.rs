@@ -1,9 +1,10 @@
 //! Editable text: single line or multi-line, with selection, clipboard,
 //! word navigation, password masking and a blinking caret. The caret moves
 //! by grapheme, and the arrow keys move it on screen through
-//! bidirectional text.
+//! bidirectional text. Text an input method is composing is shown
+//! underlined at the caret until it is committed.
 
-use crate::event::{Cursor, Event, Key, MouseButton, PointerKind};
+use crate::event::{Cursor, Event, ImeEvent, ImeState, Key, MouseButton, PointerKind};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::text::segment::{next_grapheme, prev_grapheme};
 use crate::text::unicode::{self, Category};
@@ -27,11 +28,17 @@ pub struct EditState {
     /// Remembered x for vertical caret movement.
     goal_x: Option<f32>,
     dragging: bool,
+    /// Text an input method is composing, shown at the caret.
+    preedit: String,
+    /// The input method's caret or highlighted clause within `preedit`.
+    preedit_cursor: Option<(usize, usize)>,
+    /// Bumped when the field ends composing itself.
+    ime_serial: u32,
 }
 
 impl Default for EditState {
     fn default() -> Self {
-        EditState { cursor: 0, anchor: 0, scroll: Point::ZERO, epoch: Instant::now(), goal_x: None, dragging: false }
+        EditState { cursor: 0, anchor: 0, scroll: Point::ZERO, epoch: Instant::now(), goal_x: None, dragging: false, preedit: String::new(), preedit_cursor: None, ime_serial: 0 }
     }
 }
 
@@ -134,8 +141,32 @@ impl<M> TextInput<M> {
         self.value.char_indices().nth(n).map(|(i, _)| i).unwrap_or(self.value.len())
     }
 
+    /// What is laid out: the display string with any text being composed
+    /// at the caret.
+    fn shown(&self, st: &EditState) -> String {
+        let d = self.display();
+        if st.preedit.is_empty() {
+            return d;
+        }
+        let at = self.display_offset(st.cursor).min(d.len());
+        format!("{}{}{}", &d[..at], st.preedit, &d[at..])
+    }
+
     fn caret_point(&self, cursor: usize) -> Point {
-        let (x, line) = self.laid.caret(self.display_offset(cursor));
+        self.point_at(self.display_offset(cursor))
+    }
+
+    /// Where the caret is drawn: inside the text being composed, if any.
+    fn shown_caret(&self, st: &EditState) -> Point {
+        if st.preedit.is_empty() {
+            return self.caret_point(st.cursor);
+        }
+        let inside = st.preedit_cursor.map_or(st.preedit.len(), |c| c.0.min(st.preedit.len()));
+        self.point_at(self.display_offset(st.cursor) + inside)
+    }
+
+    fn point_at(&self, shown: usize) -> Point {
+        let (x, line) = self.laid.caret(shown);
         let y = self.laid.lines.get(line).map(|l| l.y).unwrap_or(0.0);
         Point::new(x, y)
     }
@@ -169,6 +200,75 @@ impl<M> TextInput<M> {
             }
         }
         cx.request_layout();
+    }
+
+    /// Commit what an input method was composing, as when the user clicks
+    /// or leaves the field mid-word, and have the input method start over.
+    fn end_composing(&mut self, cx: &mut EventCx<M>) {
+        let st = cx.state::<EditState>();
+        if st.preedit.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut st.preedit);
+        st.preedit_cursor = None;
+        st.ime_serial = st.ime_serial.wrapping_add(1);
+        self.insert(cx, &text);
+    }
+
+    fn ime_event(&mut self, cx: &mut EventCx<M>, ev: &ImeEvent) -> bool {
+        if self.on_input.is_none() {
+            return false;
+        }
+        match ev {
+            ImeEvent::Preedit { text, cursor } => {
+                // Composing replaces the selection; a password is never composed.
+                if self.password {
+                    return true;
+                }
+                let (a, b) = cx.state::<EditState>().selection();
+                if !text.is_empty() && a != b {
+                    self.edit(cx, |v, st| {
+                        v.replace_range(a..b, "");
+                        st.cursor = a;
+                        st.anchor = a;
+                    });
+                }
+                let now = cx.now;
+                let st = cx.state::<EditState>();
+                st.preedit = text.clone();
+                st.preedit_cursor = *cursor;
+                st.epoch = now;
+                cx.request_layout();
+            }
+            ImeEvent::Commit(text) => {
+                let st = cx.state::<EditState>();
+                st.preedit.clear();
+                st.preedit_cursor = None;
+                self.insert(cx, text);
+            }
+            ImeEvent::DeleteSurrounding { before, after } => {
+                let st = cx.state::<EditState>();
+                st.preedit.clear();
+                st.preedit_cursor = None;
+                let (before, after) = (*before, *after);
+                self.edit(cx, |v, st| {
+                    let (a, b) = st.selection();
+                    let mut start = a.saturating_sub(before);
+                    while !v.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    let mut end = (b + after).min(v.len());
+                    while !v.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    v.replace_range(b..end, "");
+                    v.replace_range(start..a, "");
+                    st.cursor -= a - start;
+                    st.anchor -= a - start;
+                });
+            }
+        }
+        true
     }
 
     fn insert(&mut self, cx: &mut EventCx<M>, text: &str) {
@@ -249,7 +349,7 @@ impl<M> Widget<M> for TextInput<M> {
         let width = if bc.max.w.is_finite() { bc.max.w } else { 220.0 };
         let width = width.max(bc.min.w);
         let inner_w = (width - pad.horizontal()).max(1.0);
-        let display = self.display();
+        let display = self.shown(cx.state::<EditState>());
         self.laid = cx.fonts.layout(&display, &style, if self.multiline { Some(inner_w) } else { None });
         self.placeholder_laid = cx.fonts.layout(&self.placeholder, &style, if self.multiline { Some(inner_w) } else { None });
         let lh = cx.fonts.line_height(&style);
@@ -268,9 +368,9 @@ impl<M> Widget<M> for TextInput<M> {
             while !self.value.is_char_boundary(st.anchor) {
                 st.anchor -= 1;
             }
-            st.cursor
+            st.clone()
         };
-        let cp = self.caret_point(caret);
+        let cp = self.shown_caret(&caret);
         let content = self.laid.size;
         let st = cx.state::<EditState>();
         if self.multiline {
@@ -309,7 +409,7 @@ impl<M> Widget<M> for TextInput<M> {
         let inner = Rect::new(pad.left, pad.top, self.inner.w, self.inner.h);
         cx.painter.push_clip(inner.inflate(1.0));
         let origin = Point::new(pad.left - st.scroll.x, pad.top - st.scroll.y + self.content_dy());
-        if self.value.is_empty() {
+        if self.value.is_empty() && st.preedit.is_empty() {
             let dy = if self.multiline { 0.0 } else { (self.inner.h - self.placeholder_laid.size.h) * 0.5 };
             cx.painter.text(&self.placeholder_laid, Point::new(origin.x, pad.top + dy), t.text_muted);
         } else {
@@ -321,13 +421,28 @@ impl<M> Widget<M> for TextInput<M> {
                     cx.painter.fill(r.translate(origin), Radii::all(2.0), t.selection);
                 }
             }
+            // Text being composed: underlined, with the input method's
+            // highlighted clause (when converting) shaded.
+            if !st.preedit.is_empty() {
+                let at = self.display_offset(st.cursor);
+                if let Some((c0, c1)) = st.preedit_cursor.filter(|c| c.0 < c.1) {
+                    for r in self.laid.selection_rects(at + c0.min(st.preedit.len()), at + c1.min(st.preedit.len())) {
+                        cx.painter.fill(r.translate(origin), Radii::all(2.0), t.selection);
+                    }
+                }
+                for r in self.laid.selection_rects(at, at + st.preedit.len()) {
+                    let r = r.translate(origin);
+                    cx.painter.fill(Rect::new(r.x, r.y + r.h * 0.88, r.w, 1.0), Radii::ZERO, t.text);
+                }
+            }
             cx.painter.text(&self.laid, origin, t.text);
         }
+        let caret_hidden = !st.preedit.is_empty() && st.preedit_cursor.is_none();
         if focused {
             let elapsed = cx.now.duration_since(st.epoch);
-            let visible = (elapsed.as_millis() / BLINK.as_millis()) % 2 == 0;
+            let visible = (elapsed.as_millis() / BLINK.as_millis()) % 2 == 0 && !caret_hidden;
             if visible {
-                let cp = self.caret_point(st.cursor);
+                let cp = self.shown_caret(&st);
                 let lh = self.line_height();
                 let caret = Rect::new(origin.x + cp.x - 0.5, origin.y + cp.y + lh * 0.12, 1.5, lh * 0.76);
                 cx.painter.fill(caret, Radii::ZERO, t.text);
@@ -341,6 +456,9 @@ impl<M> Widget<M> for TextInput<M> {
     fn event(&mut self, cx: &mut EventCx<M>, ev: &Event, _size: Size) -> bool {
         match ev {
             Event::FocusGained | Event::FocusLost => {
+                if matches!(ev, Event::FocusLost) {
+                    self.end_composing(cx);
+                }
                 cx.state::<EditState>().epoch = cx.now;
                 cx.request_paint();
                 true
@@ -351,6 +469,9 @@ impl<M> Widget<M> for TextInput<M> {
             }
             Event::Pointer(p) => match p.kind {
                 PointerKind::Down(MouseButton::Left) => {
+                    // The text being composed is laid out where the click
+                    // lands, so committing it keeps the hit offsets right.
+                    self.end_composing(cx);
                     cx.request_focus();
                     cx.capture_pointer();
                     let st = std::mem::take(cx.state::<EditState>());
@@ -414,8 +535,15 @@ impl<M> Widget<M> for TextInput<M> {
                 self.insert(cx, &s);
                 true
             }
-            Event::Key(k) => self.key(cx, k),
+            Event::Key(k) => {
+                if !matches!(k.key, Key::Shift | Key::Control | Key::Alt | Key::Logo | Key::CapsLock) {
+                    self.end_composing(cx);
+                }
+                self.key(cx, k)
+            }
+            Event::Ime(e) => self.ime_event(cx, e),
             Event::Access(AccessAction::SetSelection { anchor, caret }) => {
+                self.end_composing(cx);
                 let byte = |n: usize| self.value.char_indices().nth(n).map_or(self.value.len(), |(i, _)| i);
                 let now = cx.now;
                 let st = cx.state::<EditState>();
@@ -446,6 +574,17 @@ impl<M> Widget<M> for TextInput<M> {
             placeholder: self.placeholder.clone(),
         };
         Access { text: Some(text), ..Access::new(Role::TextInput) }
+    }
+
+    fn ime(&self, cx: &AccessCx) -> Option<ImeState> {
+        self.on_input.as_ref()?;
+        let st = cx.state::<EditState>().cloned().unwrap_or_default();
+        let cp = self.shown_caret(&st);
+        let x = (self.padding.left - st.scroll.x + cp.x).clamp(0.0, self.inner.w + self.padding.horizontal());
+        let y = self.padding.top - st.scroll.y + self.content_dy() + cp.y;
+        let (surrounding, cursor, anchor) = if self.password { (String::new(), 0, 0) } else { (self.value.clone(), st.cursor, st.anchor) };
+        let caret = Rect::new(x, y, 1.0, self.line_height());
+        Some(ImeState { id: 0, caret, surrounding, cursor, anchor, password: self.password, multiline: self.multiline, serial: st.ime_serial })
     }
 
     fn focusable(&self) -> bool {

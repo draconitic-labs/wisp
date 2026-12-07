@@ -1,12 +1,14 @@
 //! The Windows backend: Win32 windows that show the software renderer's
 //! pixels through GDI, keyboard and mouse input from window messages, input
-//! methods through IMM, and the clipboard. It calls the system's DLLs
-//! directly; there is no C library in between.
+//! methods through IMM, the clipboard, and drag and drop through OLE. It
+//! calls the system's DLLs directly; there is no C library in between.
 
+mod com;
+mod dnd;
 mod sys;
 
 use super::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
-use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::render::raster::Target;
 use crate::ui::{ResizeEdge, WindowRequest};
@@ -37,6 +39,8 @@ thread_local! {
 struct Shared {
     wins: HashMap<HWND, Win>,
     events: Vec<PlatformEvent>,
+    /// The app's drag is under way (on its own thread).
+    dragging: bool,
 }
 
 struct Win {
@@ -62,6 +66,7 @@ struct Win {
     /// The first half of a character outside the Basic Multilingual Plane,
     /// from a `WM_CHAR` of its own.
     high_surrogate: Option<u16>,
+    drop: dnd::DropState,
 }
 
 impl Win {
@@ -137,6 +142,16 @@ fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Win, &mut Vec<PlatformEvent>) -> 
 
 fn push(hwnd: HWND, ev: PlatformEvent) {
     with_win(hwnd, |_, events| events.push(ev));
+}
+
+/// Text as Windows exchanges it: UTF-16, lines ending in CR LF, then a NUL.
+fn to_windows_text(text: &str) -> Vec<u16> {
+    text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Text from Windows, with lines ending in LF.
+fn from_windows_text(units: &[u16]) -> String {
+    String::from_utf16_lossy(units).replace("\r\n", "\n")
 }
 
 fn mods() -> Modifiers {
@@ -485,6 +500,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             pointer_at(hwnd, kind, p.x, p.y);
             Some(0)
         }
+        // Keys come to the app's thread, not to the drag's.
+        WM_KEYDOWN if wp as u32 == VK_ESCAPE && SHARED.with(|s| s.try_borrow().is_ok_and(|s| s.dragging)) => {
+            dnd::cancel();
+            Some(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => key_down(hwnd, msg, wp as u32, lp),
         // Releasing Alt would otherwise enter the window menu.
         WM_KEYUP | WM_SYSKEYUP => Some(0),
@@ -511,6 +531,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_IME_CHAR => Some(0),
         WM_WAKE => Some(0),
+        dnd::WM_DRAG_DONE => {
+            let _ = SHARED.with(|s| s.try_borrow_mut().map(|mut s| s.dragging = false));
+            push(wp as HWND, PlatformEvent::DragEnded(wp as Handle, lp != 0));
+            Some(0)
+        }
         _ => None,
     }
 }
@@ -518,9 +543,12 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 pub struct Windows {
     class: Vec<u16>,
     inst: HINSTANCE,
-    /// A message-only window: the waker posts to it, and it owns what the
-    /// app puts on the clipboard.
+    /// A message-only window: the waker posts to it, it owns what the app
+    /// puts on the clipboard, and it hears when the app's drag ends.
     hidden: HWND,
+    /// OLE is set up on the thread, so windows can be drop targets (not
+    /// when the app chose another COM apartment first).
+    ole: bool,
 }
 
 /// Open the Windows backend.
@@ -560,7 +588,7 @@ impl Windows {
         if hidden == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Windows { class, inst, hidden })
+        Ok(Windows { class, inst, hidden, ole: dnd::init() })
     }
 
     /// Dispatch every message waiting, which runs the window procedure.
@@ -591,6 +619,9 @@ impl Drop for Windows {
             self.destroy_window(w as Handle);
         }
         destroy_window(self.hidden);
+        if self.ole {
+            dnd::uninit();
+        }
     }
 }
 
@@ -626,8 +657,11 @@ impl Backend for Windows {
             0 => dpi,
             d => d,
         };
-        let win = Win { frameless, style, min_size: opts.min_size, size: (0, 0), dpi: wdpi, maximized: false, minimized: false, sent: None, cursor: Cursor::Default, hover: false, pointer: Point::ZERO, dib: None, frame_due: None, ime: None, high_surrogate: None };
+        let win = Win { frameless, style, min_size: opts.min_size, size: (0, 0), dpi: wdpi, maximized: false, minimized: false, sent: None, cursor: Cursor::Default, hover: false, pointer: Point::ZERO, dib: None, frame_due: None, ime: None, high_surrogate: None, drop: Default::default() };
         with(|s| s.wins.insert(hwnd, win));
+        if self.ole {
+            dnd::register(hwnd);
+        }
         // On another monitor than the primary one the scale differs; a
         // frameless window drops its frame only once it is known.
         if wdpi != dpi || frameless {
@@ -653,6 +687,7 @@ impl Backend for Windows {
         // Messages sent while the window goes away are no longer reported.
         let win = with(|s| s.wins.remove(&hwnd));
         if win.is_some() {
+            dnd::revoke(hwnd);
             destroy_window(hwnd);
         }
     }
@@ -666,8 +701,24 @@ impl Backend for Windows {
             x.cursor = cursor;
             x.hover
         });
-        if over == Some(true) {
+        // During the app's drag the cursor shows the drop's effect.
+        if over == Some(true) && !with(|s| s.dragging) {
             set_cursor(load_cursor(cursor));
+        }
+    }
+
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        with_win(w as HWND, |x, _| x.drop.answer(accept));
+    }
+
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        // One drag at a time; the button that started one is still held.
+        let busy = with(|s| std::mem::replace(&mut s.dragging, true));
+        if busy || !dnd::start(w as HWND, data, self.hidden) {
+            if !busy {
+                with(|s| s.dragging = false);
+            }
+            push(w as HWND, PlatformEvent::DragEnded(w, false));
         }
     }
 
@@ -780,24 +831,16 @@ impl Backend for Windows {
     }
 
     fn clipboard_set(&mut self, text: String) {
-        // Lines end in CR LF on the Windows clipboard.
-        let data: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect();
+        let mem = global_copy(&to_windows_text(&text));
         if !self.open_clipboard() {
+            if mem != 0 {
+                global_free(mem);
+            }
             return;
         }
         empty_clipboard();
-        let mem = global_alloc(GMEM_MOVEABLE, data.len() * 2);
-        let p = if mem != 0 { global_lock(mem) as *mut u16 } else { null_mut() };
-        if !p.is_null() {
-            // SAFETY: `mem` was allocated with room for `data`, and is
-            // locked at `p`.
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
-            global_unlock(mem);
-            // The clipboard owns the memory once it takes it.
-            if set_clipboard_data(CF_UNICODETEXT, mem) == 0 {
-                global_free(mem);
-            }
-        } else if mem != 0 {
+        // The clipboard owns the memory once it takes it.
+        if mem != 0 && set_clipboard_data(CF_UNICODETEXT, mem) == 0 {
             global_free(mem);
         }
         close_clipboard();
@@ -807,17 +850,7 @@ impl Backend for Windows {
         if clipboard_has(CF_UNICODETEXT) == 0 || !self.open_clipboard() {
             return None;
         }
-        let mut out = None;
-        let mem = clipboard_data(CF_UNICODETEXT);
-        let p = if mem != 0 { global_lock(mem) as *const u16 } else { std::ptr::null() };
-        if !p.is_null() {
-            // SAFETY: the clipboard's memory is locked at `p` and holds
-            // `global_size` bytes; the text ends at a NUL within it.
-            let units = unsafe { std::slice::from_raw_parts(p, global_size(mem) / 2) };
-            let n = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-            out = Some(String::from_utf16_lossy(&units[..n]).replace("\r\n", "\n"));
-            global_unlock(mem);
-        }
+        let out = global_units(clipboard_data(CF_UNICODETEXT)).map(|u| from_windows_text(&u));
         close_clipboard();
         out
     }

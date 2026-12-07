@@ -228,6 +228,9 @@ pub const QS_ALLINPUT: u32 = 0x04FF;
 pub const MWMO_INPUTAVAILABLE: u32 = 0x4;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const MK_LBUTTON: usize = 0x1;
+pub const VK_LBUTTON: i32 = 0x01;
+pub const VK_RBUTTON: i32 = 0x02;
+pub const SM_SWAPBUTTON: i32 = 23;
 pub const MK_RBUTTON: usize = 0x2;
 pub const MK_MBUTTON: usize = 0x10;
 pub const MK_XBUTTON1: usize = 0x20;
@@ -323,6 +326,7 @@ unsafe extern "system" {
     pub fn AdjustWindowRectExForDpi(r: *mut RECT, style: u32, menu: BOOL, ex: u32, dpi: u32) -> BOOL;
     pub fn GetDpiForWindow(h: HWND) -> u32;
     pub fn GetDpiForSystem() -> u32;
+    pub fn AttachThreadInput(from: u32, to: u32, attach: BOOL) -> BOOL;
     pub fn SetProcessDpiAwarenessContext(c: isize) -> BOOL;
     pub fn MonitorFromRect(r: *const RECT, flags: u32) -> HMONITOR;
     pub fn GetMonitorInfoW(m: HMONITOR, info: *mut MONITORINFO) -> BOOL;
@@ -346,6 +350,8 @@ unsafe extern "system" {
     pub fn GetCapture() -> HWND;
     pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> BOOL;
     pub fn GetKeyState(vk: i32) -> i16;
+    pub fn GetAsyncKeyState(vk: i32) -> i16;
+    pub fn GetSystemMetrics(index: i32) -> i32;
     pub fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
     pub fn IsZoomed(h: HWND) -> BOOL;
     pub fn GetCursorPos(p: *mut POINT) -> BOOL;
@@ -359,6 +365,7 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub fn GetCurrentThreadId() -> u32;
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     pub fn GlobalAlloc(flags: u32, bytes: usize) -> HGLOBAL;
     pub fn GlobalLock(m: HGLOBAL) -> *mut c_void;
@@ -412,6 +419,8 @@ value_calls! {
     fn dpi_for_window(h: HWND) -> u32 = GetDpiForWindow;
     fn dpi_for_system() -> u32 = GetDpiForSystem;
     fn set_dpi_awareness(c: isize) -> BOOL = SetProcessDpiAwarenessContext;
+    fn attach_thread_input(from: u32, to: u32, attach: BOOL) -> BOOL = AttachThreadInput;
+    fn current_thread_id() -> u32 = GetCurrentThreadId;
     /// Only for messages whose `lParam` is not a pointer (system messages
     /// that carry one are refused when posted).
     fn post_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BOOL = PostMessageW;
@@ -419,6 +428,8 @@ value_calls! {
     fn set_capture(h: HWND) -> HWND = SetCapture;
     fn release_capture() -> BOOL = ReleaseCapture;
     fn key_state(vk: i32) -> i16 = GetKeyState;
+    fn async_key_state(vk: i32) -> i16 = GetAsyncKeyState;
+    fn system_metric(index: i32) -> i32 = GetSystemMetrics;
     fn map_virtual_key(code: u32, kind: u32) -> u32 = MapVirtualKeyW;
     fn is_zoomed(h: HWND) -> BOOL = IsZoomed;
     fn get_dc(h: HWND) -> HDC = GetDC;
@@ -585,6 +596,38 @@ pub fn imm_set_composition_window(c: HIMC, f: &COMPOSITIONFORM) {
 pub fn imm_set_candidate_window(c: HIMC, f: &CANDIDATEFORM) {
     // SAFETY: `f` is live for the call.
     unsafe { ImmSetCandidateWindow(c, f) };
+}
+
+/// Movable global memory holding a copy of `data`, or 0 when there is no
+/// memory.
+pub fn global_copy<T: Copy>(data: &[T]) -> HGLOBAL {
+    let bytes = size_of_val(data);
+    let mem = global_alloc(GMEM_MOVEABLE, bytes.max(1));
+    let p = if mem != 0 { global_lock(mem) } else { null_mut() };
+    if p.is_null() {
+        if mem != 0 {
+            global_free(mem);
+        }
+        return 0;
+    }
+    // SAFETY: `mem` holds at least `bytes` bytes and is locked at `p`.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), p.cast::<u8>(), bytes) };
+    global_unlock(mem);
+    mem
+}
+
+/// The UTF-16 units in global memory, up to the first NUL.
+pub fn global_units(mem: HGLOBAL) -> Option<Vec<u16>> {
+    let p = if mem != 0 { global_lock(mem) as *const u16 } else { null() };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the memory is locked at `p` and holds `global_size` bytes.
+    let units = unsafe { std::slice::from_raw_parts(p, global_size(mem) / 2) };
+    let n = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    let out = units[..n].to_vec();
+    global_unlock(mem);
+    Some(out)
 }
 
 /// `s` as a NUL-terminated UTF-16 string.

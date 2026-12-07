@@ -79,6 +79,8 @@ pub struct Font {
     kern: HashMap<u32, i16>,
     /// Offsets of the OpenType layout tables (0 when absent).
     pub(crate) ot: super::ot::Tables,
+    /// Shaping plans already built, by script and direction.
+    pub(crate) plans: std::sync::Mutex<HashMap<(super::unicode::Script, bool), std::sync::Arc<super::shape::ShapePlan>>>,
 }
 
 impl std::fmt::Debug for Font {
@@ -195,6 +197,7 @@ impl Font {
             cmap,
             kern,
             ot,
+            plans: Default::default(),
         })
     }
 

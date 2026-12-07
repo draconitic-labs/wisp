@@ -1,8 +1,12 @@
 //! Editable text: single line or multi-line, with selection, clipboard,
-//! word navigation, password masking and a blinking caret.
+//! word navigation, password masking and a blinking caret. The caret moves
+//! by grapheme, and the arrow keys move it on screen through
+//! bidirectional text.
 
 use crate::event::{Cursor, Event, Key, MouseButton, PointerKind};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
+use crate::text::segment::{next_grapheme, prev_grapheme};
+use crate::text::unicode::{self, Category};
 use crate::text::{FamilyId, TextLayout, TextStyle};
 use crate::ui::{Constraints, EventCx, LayoutCx, PaintCx, Widget};
 use std::time::{Duration, Instant};
@@ -139,8 +143,14 @@ impl<M> TextInput<M> {
         self.laid.lines.first().map(|l| l.height).unwrap_or(16.0)
     }
 
+    /// A single line taller than the box (a script whose font needs more
+    /// room, such as Arabic) is centred in it.
+    fn content_dy(&self) -> f32 {
+        if self.multiline { 0.0 } else { (self.inner.h - self.laid.size.h) * 0.5 }
+    }
+
     fn hit(&self, local: Point, st: &EditState) -> usize {
-        let p = Point::new(local.x - self.padding.left + st.scroll.x, local.y - self.padding.top + st.scroll.y);
+        let p = Point::new(local.x - self.padding.left + st.scroll.x, local.y - self.padding.top - self.content_dy() + st.scroll.y);
         let d = self.laid.hit_test(p, self.display().len());
         self.value_offset(d)
     }
@@ -179,8 +189,18 @@ fn next_char(s: &str, i: usize) -> usize {
     s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
 }
 
+/// Where Backspace deletes back to from `i`: one character, so a mistyped
+/// vowel sign or accent can be fixed alone, but a whole emoji or flag.
+fn backspace_to(s: &str, i: usize) -> usize {
+    let g = prev_grapheme(s, i);
+    let emoji = s[g..i].chars().any(|c| unicode::EmojiProps::of(c).extended_pictographic() || matches!(c as u32, 0x1f1e6..=0x1f1ff | 0x200d | 0xfe0f));
+    if emoji { g } else { prev_char(s, i) }
+}
+
+/// Word characters, including the marks and joiners inside words of
+/// scripts such as Devanagari.
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || matches!(Category::of(c), Category::NonspacingMark | Category::SpacingMark | Category::EnclosingMark) || matches!(c, '\u{200c}' | '\u{200d}')
 }
 
 fn prev_word(s: &str, mut i: usize) -> usize {
@@ -287,23 +307,17 @@ impl<M> Widget<M> for TextInput<M> {
         let pad = self.padding;
         let inner = Rect::new(pad.left, pad.top, self.inner.w, self.inner.h);
         cx.painter.push_clip(inner.inflate(1.0));
-        let origin = Point::new(pad.left - st.scroll.x, pad.top - st.scroll.y);
+        let origin = Point::new(pad.left - st.scroll.x, pad.top - st.scroll.y + self.content_dy());
         if self.value.is_empty() {
-            cx.painter.text(&self.placeholder_laid, origin, t.text_muted);
+            let dy = if self.multiline { 0.0 } else { (self.inner.h - self.placeholder_laid.size.h) * 0.5 };
+            cx.painter.text(&self.placeholder_laid, Point::new(origin.x, pad.top + dy), t.text_muted);
         } else {
-            // Selection highlight, one rectangle per line.
+            // Selection highlight: in bidirectional text a line can need
+            // several rectangles.
             let (a, b) = st.selection();
             if a != b && focused {
-                let (da, db) = (self.display_offset(a), self.display_offset(b));
-                for line in &self.laid.lines {
-                    let (ls, le) = (line.text.start, line.text.end);
-                    if db <= ls || da > le {
-                        continue;
-                    }
-                    let x0 = self.laid.caret(da.max(ls)).0;
-                    let x1 = if db > le { line.width + 4.0 } else { self.laid.caret(db).0 };
-                    let sel = Rect::new(origin.x + x0, origin.y + line.y, (x1 - x0).max(1.0), line.height);
-                    cx.painter.fill(sel, Radii::all(2.0), t.selection);
+                for r in self.laid.selection_rects(self.display_offset(a), self.display_offset(b)) {
+                    cx.painter.fill(r.translate(origin), Radii::all(2.0), t.selection);
                 }
             }
             cx.painter.text(&self.laid, origin, t.text);
@@ -466,9 +480,9 @@ impl<M> TextInput<M> {
                     let (mut a, mut b) = st.selection();
                     if a == b {
                         if back {
-                            a = if word { prev_word(v, a) } else { prev_char(v, a) };
+                            a = if word { prev_word(v, a) } else { backspace_to(v, a) };
                         } else {
-                            b = if word { next_word(v, b) } else { next_char(v, b) };
+                            b = if word { next_word(v, b) } else { next_grapheme(v, b) };
                         }
                     }
                     v.replace_range(a..b, "");
@@ -477,30 +491,28 @@ impl<M> TextInput<M> {
                 });
                 true
             }
-            Key::Left => {
-                move_to(self, cx, &|v, st| {
+            Key::Left | Key::Right => {
+                let right = k.key == Key::Right;
+                let to = {
+                    let st = cx.state::<EditState>();
                     let (a, b) = st.selection();
+                    let cursor = st.cursor;
+                    // Which way is forward in the text on the caret's line.
+                    let line_rtl = self.laid.lines.get(self.laid.caret(self.display_offset(cursor)).1).is_some_and(|l| l.rtl);
+                    let forward = right != line_rtl;
                     if a != b && !shift {
-                        a
+                        if forward { b } else { a }
                     } else if word {
-                        prev_word(v, st.cursor)
+                        if forward { next_word(&self.value, cursor) } else { prev_word(&self.value, cursor) }
+                    } else if self.password {
+                        if forward { next_char(&self.value, cursor) } else { prev_char(&self.value, cursor) }
                     } else {
-                        prev_char(v, st.cursor)
+                        // On screen, by grapheme; at the line's edge, on to
+                        // the next or previous line.
+                        self.laid.move_visual(cursor, right).unwrap_or_else(|| if forward { next_grapheme(&self.value, cursor) } else { prev_grapheme(&self.value, cursor) })
                     }
-                });
-                true
-            }
-            Key::Right => {
-                move_to(self, cx, &|v, st| {
-                    let (a, b) = st.selection();
-                    if a != b && !shift {
-                        b
-                    } else if word {
-                        next_word(v, st.cursor)
-                    } else {
-                        next_char(v, st.cursor)
-                    }
-                });
+                };
+                move_to(self, cx, &|_, _| to);
                 true
             }
             Key::Home => {
@@ -562,6 +574,16 @@ mod tests {
         assert_eq!(prev_word(s, s.len()), 11);
         assert_eq!(prev_word(s, 11), 7);
         assert_eq!(word_at(s, 8), (7, 10));
+    }
+
+    #[test]
+    fn backspace_deletes_a_character_but_a_whole_emoji() {
+        // "कि": Backspace removes only the vowel sign.
+        assert_eq!(backspace_to("कि", 6), 3);
+        let family = "a👨\u{200d}👩";
+        assert_eq!(backspace_to(family, family.len()), 1);
+        // Word motion does not stop inside a Devanagari word.
+        assert_eq!(next_word("नमस्ते दुनिया", 0), "नमस्ते".len());
     }
 
     #[test]

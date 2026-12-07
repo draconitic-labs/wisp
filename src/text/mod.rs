@@ -2,6 +2,7 @@
 
 pub mod bidi;
 mod indic;
+mod layout;
 pub(crate) mod ot;
 pub mod segment;
 pub mod shape;
@@ -9,11 +10,13 @@ pub mod ttf;
 pub mod unicode;
 pub(crate) mod unicode_data;
 
-use crate::geom::{Point, Size};
+use crate::geom::Point;
 use crate::render::raster::rasterize_mask;
+pub use layout::{Cell, Glyph, Line, TextLayout};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 pub use ttf::{Font, FontError};
+use unicode::Script;
 
 /// Index of a loaded face in [`Fonts`].
 pub type FaceId = u16;
@@ -91,8 +94,15 @@ pub struct Fonts {
     families: Vec<Family>,
     fallback: Vec<FaceId>,
     pending_fallback: Vec<PathBuf>,
-    /// Cache of character → face for characters not in the primary face.
-    fallback_hits: HashMap<char, Option<FaceId>>,
+    /// Every font file found: lowercase file name → path.
+    index: HashMap<String, PathBuf>,
+    /// Faces loaded from files, so a file is loaded once.
+    loaded: HashMap<PathBuf, FaceId>,
+    /// Faces found for a script, tried before the general fallbacks.
+    script_faces: HashMap<Script, Vec<FaceId>>,
+    /// Recent layouts of short texts; widgets lay out the same text on
+    /// every layout pass.
+    layouts: HashMap<layout::Key, TextLayout>,
 }
 
 const SANS: &[[&str; 4]] = &[
@@ -128,6 +138,66 @@ const FALLBACK: &[&str] = &[
     "seguisym.ttf",
 ];
 
+/// Files known to cover a script on Windows, macOS or Linux, tried after
+/// the files named for the script (Noto Sans Arabic for Arabic and so on).
+const SCRIPT_FONTS: &[(&[u8; 4], &[&str])] = &[
+    (b"Arab", &["segoeui.ttf", "GeezaPro.ttc", "DejaVuSans.ttf"]),
+    (b"Hebr", &["segoeui.ttf", "ArialHB.ttc", "DejaVuSans.ttf"]),
+    (b"Syrc", &["estre.ttf"]),
+    (b"Thaa", &["mvboli.ttf"]),
+    (b"Deva", &["Nirmala.ttf", "Kohinoor.ttc"]),
+    (b"Beng", &["Nirmala.ttf", "KohinoorBangla.ttc"]),
+    (b"Guru", &["Nirmala.ttf"]),
+    (b"Gujr", &["Nirmala.ttf", "KohinoorGujarati.ttc"]),
+    (b"Orya", &["Nirmala.ttf"]),
+    (b"Taml", &["Nirmala.ttf"]),
+    (b"Telu", &["Nirmala.ttf", "KohinoorTelugu.ttc"]),
+    (b"Knda", &["Nirmala.ttf"]),
+    (b"Mlym", &["Nirmala.ttf"]),
+    (b"Sinh", &["Nirmala.ttf"]),
+    (b"Thai", &["LeelawUI.ttf", "tahoma.ttf", "Thonburi.ttc"]),
+    (b"Laoo", &["LeelawUI.ttf"]),
+    (b"Khmr", &["LeelawUI.ttf"]),
+    (b"Mymr", &["mmrtext.ttf"]),
+    (b"Ethi", &["ebrima.ttf"]),
+    (b"Tibt", &["himalaya.ttf"]),
+    (b"Grek", &["DejaVuSans.ttf", "segoeui.ttf"]),
+    (b"Cyrl", &["DejaVuSans.ttf", "segoeui.ttf"]),
+    (b"Armn", &["DejaVuSans.ttf", "segoeui.ttf"]),
+    (b"Geor", &["DejaVuSans.ttf", "segoeui.ttf"]),
+    (b"Hani", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "wqy-zenhei.ttc", "msyh.ttc", "msgothic.ttc", "simsun.ttc", "PingFang.ttc"]),
+    (b"Hira", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
+    (b"Kana", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
+    (b"Bopo", &["DroidSansFallbackFull.ttf", "msjh.ttc", "PingFang.ttc"]),
+    (b"Hang", &["DroidSansFallbackFull.ttf", "wqy-microhei.ttc", "malgun.ttf", "AppleSDGothicNeo.ttc"]),
+];
+
+/// How well a font file name suits a script (lower is better): Noto Sans,
+/// then Noto Serif, then other Noto families, then any name with the
+/// script's name as a word (`lohit-devanagari.ttf`). Bold, italic and
+/// other styles are skipped.
+fn name_rank(file: &str, script: &str) -> Option<u8> {
+    let stem = file.rsplit_once('.').map_or(file, |s| s.0);
+    if ["bold", "italic", "light", "thin", "black", "medium", "condensed", "extra", "semi"].iter().any(|s| stem.contains(s)) {
+        return None;
+    }
+    let tail_ok = |rest: &str| rest.is_empty() || rest.starts_with(['-', '[', '_']) || rest.starts_with("ui");
+    for (rank, prefix) in [(0, "notosans"), (1, "notoserif")] {
+        if let Some(rest) = stem.strip_prefix(prefix).and_then(|r| r.strip_prefix(script)) {
+            return tail_ok(rest).then_some(rank);
+        }
+    }
+    if stem.starts_with("noto") {
+        if let Some(at) = stem.find(script) {
+            if tail_ok(&stem[at + script.len()..]) {
+                return Some(2);
+            }
+        }
+    }
+    let words: Vec<&str> = stem.split(['-', '_', '[']).collect();
+    words.contains(&script).then_some(3)
+}
+
 fn font_dirs() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     if let Ok(extra) = std::env::var("WISP_FONT_DIR") {
@@ -137,9 +207,12 @@ fn font_dirs() -> Vec<PathBuf> {
         let h = PathBuf::from(home);
         v.push(h.join(".local/share/fonts"));
         v.push(h.join(".fonts"));
+        v.push(h.join("Library/Fonts"));
     }
     v.push("/usr/share/fonts".into());
     v.push("/usr/local/share/fonts".into());
+    v.push("/System/Library/Fonts".into());
+    v.push("/Library/Fonts".into());
     v.push("C:\\Windows\\Fonts".into());
     v
 }
@@ -174,7 +247,16 @@ fn index_font_files() -> HashMap<String, PathBuf> {
 impl Fonts {
     /// An empty database; add faces with [`Fonts::add_family`].
     pub fn empty() -> Fonts {
-        Fonts { faces: Vec::new(), families: vec![Family::default(), Family::default()], fallback: Vec::new(), pending_fallback: Vec::new(), fallback_hits: HashMap::new() }
+        Fonts {
+            faces: Vec::new(),
+            families: vec![Family::default(), Family::default()],
+            fallback: Vec::new(),
+            pending_fallback: Vec::new(),
+            index: HashMap::new(),
+            loaded: HashMap::new(),
+            script_faces: HashMap::new(),
+            layouts: HashMap::new(),
+        }
     }
 
     /// Find sans and monospace families among installed fonts.
@@ -213,18 +295,34 @@ impl Fonts {
             f.families[1].faces = f.families[0].faces;
         }
         f.pending_fallback = FALLBACK.iter().filter_map(|n| index.get(&n.to_ascii_lowercase()).cloned()).collect();
+        f.index = index;
         f
     }
 
+    /// Load a font file (the first face of a collection). Loading the same
+    /// path again returns the same face.
     pub fn load_file(&mut self, path: &FsPath) -> Result<FaceId, Box<dyn std::error::Error>> {
+        if let Some(&id) = self.loaded.get(path) {
+            return Ok(id);
+        }
         let bytes = std::fs::read(path)?;
-        Ok(self.add_face(Font::from_bytes(bytes, 0)?))
+        let id = self.add_face(Font::from_bytes(bytes, 0)?);
+        self.loaded.insert(path.to_path_buf(), id);
+        Ok(id)
     }
 
     pub fn add_face(&mut self, font: Font) -> FaceId {
         self.faces.push(font);
-        self.fallback_hits.clear();
+        self.layouts.clear();
         (self.faces.len() - 1) as FaceId
+    }
+
+    /// Add a face to the end of the fallback chain, for characters the
+    /// chosen family lacks.
+    pub fn add_fallback(&mut self, font: Font) -> FaceId {
+        let id = self.add_face(font);
+        self.fallback.push(id);
+        id
     }
 
     /// Register a family from font bytes (e.g. `include_bytes!`), so an app
@@ -240,6 +338,7 @@ impl Fonts {
     pub fn set_default(&mut self, family: FamilyId) {
         if let Some(f) = self.families.get(family.0 as usize) {
             self.families[0] = Family { faces: f.faces };
+            self.layouts.clear();
         }
     }
 
@@ -255,42 +354,54 @@ impl Fonts {
         self.families.get(s.family.0 as usize).and_then(|f| f.pick(s.weight)).or_else(|| self.families[0].pick(s.weight))
     }
 
-    /// Face that can draw `c`, trying the fallback chain (loaded lazily).
-    fn face_for(&mut self, primary: FaceId, c: char) -> (FaceId, u16) {
-        if let Some(g) = self.faces[primary as usize].glyph_index(c) {
-            return (primary, g);
+    /// Faces to try for a character of `script` that the primary face
+    /// lacks: faces for the script, then the general chain, loading general
+    /// fallbacks only until one has `c`.
+    fn fallback_faces(&mut self, script: Script, c: char) -> Vec<FaceId> {
+        let mut v = self.faces_for_script(script);
+        for &f in &self.fallback {
+            if !v.contains(&f) {
+                v.push(f);
+            }
         }
-        if c.is_control() || c.is_whitespace() {
-            return (primary, 0);
-        }
-        if let Some(hit) = self.fallback_hits.get(&c) {
-            return match hit {
-                Some(f) => (*f, self.faces[*f as usize].glyph_index(c).unwrap_or(0)),
-                None => (primary, 0),
-            };
-        }
-        let mut i = 0;
-        loop {
-            if i == self.fallback.len() {
-                // Load the next fallback file, if any remain.
-                if self.pending_fallback.is_empty() {
-                    break;
-                }
-                let p = self.pending_fallback.remove(0);
-                if let Ok(id) = self.load_file(&p) {
+        while !v.iter().any(|&f| self.faces[f as usize].glyph_index(c).is_some()) && !self.pending_fallback.is_empty() {
+            let p = self.pending_fallback.remove(0);
+            if let Ok(id) = self.load_file(&p) {
+                if !self.fallback.contains(&id) {
                     self.fallback.push(id);
                 }
-                continue;
+                if !v.contains(&id) {
+                    v.push(id);
+                }
             }
-            let f = self.fallback[i];
-            if let Some(g) = self.faces[f as usize].glyph_index(c) {
-                self.fallback_hits.insert(c, Some(f));
-                return (f, g);
-            }
-            i += 1;
         }
-        self.fallback_hits.insert(c, None);
-        (primary, 0)
+        v
+    }
+
+    /// Faces for a script, found by file name once and then remembered.
+    fn faces_for_script(&mut self, script: Script) -> Vec<FaceId> {
+        if let Some(v) = self.script_faces.get(&script) {
+            return v.clone();
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let name = script.name().replace('_', "").to_ascii_lowercase();
+        if script.is_real() && script != Script::LATIN && name.len() >= 3 {
+            let mut named: Vec<(u8, usize, &PathBuf)> = self.index.iter().filter_map(|(file, path)| Some((name_rank(file, &name)?, file.len(), path))).collect();
+            named.sort();
+            paths.extend(named.iter().take(3).map(|n| n.2.clone()));
+        }
+        if let Some((_, files)) = SCRIPT_FONTS.iter().find(|(iso, _)| **iso == script.iso()) {
+            for f in *files {
+                if let Some(p) = self.index.get(&f.to_ascii_lowercase()) {
+                    if !paths.contains(p) {
+                        paths.push(p.clone());
+                    }
+                }
+            }
+        }
+        let faces: Vec<FaceId> = paths.iter().filter_map(|p| self.load_file(p).ok()).collect();
+        self.script_faces.insert(script, faces.clone());
+        faces
     }
 
     /// Line height in logical pixels for a style.
@@ -303,189 +414,6 @@ impl Fonts {
             }
             None => s.size * s.line_height,
         }
-    }
-
-    /// Lay out `text`, wrapping at `max_width` (logical px) when given.
-    pub fn layout(&mut self, text: &str, s: &TextStyle, max_width: Option<f32>) -> TextLayout {
-        let mut out = TextLayout { glyphs: Vec::new(), lines: Vec::new(), size: Size::ZERO, synth_bold: false, font_size: s.size };
-        let Some((primary, synth)) = self.primary(s) else {
-            out.size = Size::new(0.0, s.size * s.line_height);
-            return out;
-        };
-        out.synth_bold = synth;
-        let (ascent, natural) = {
-            let f = self.face(primary);
-            let v = f.vmetrics;
-            let k = s.size / f.units_per_em;
-            (v.ascent * k, (v.ascent - v.descent + v.line_gap) * k)
-        };
-        let line_h = natural * s.line_height;
-        // Center the font's natural box within the line box.
-        let lead = (line_h - natural) * 0.5;
-        let embolden = if synth { s.size / 24.0 } else { 0.0 };
-        let max_w = max_width.unwrap_or(f32::INFINITY).max(0.0);
-
-        let mut line_start = 0usize; // glyph index where the current line starts
-        let mut line_text_start = 0usize;
-        let mut x = 0.0f32;
-        let mut prev: Option<(FaceId, u16)> = None;
-        // Last break opportunity on this line: (glyph index after the space, byte index).
-        let mut brk: Option<(usize, usize)> = None;
-        let finish = |out: &mut TextLayout, start: usize, end: usize, text_start: usize, text_end: usize| {
-            let y = out.lines.len() as f32 * line_h;
-            // Width ignores trailing spaces.
-            let mut w = 0.0f32;
-            for g in out.glyphs[start..end].iter().rev() {
-                if !g.space {
-                    w = g.x + g.advance;
-                    break;
-                }
-            }
-            out.lines.push(Line { glyphs: start..end, text: text_start..text_end, y, baseline: y + lead + ascent, height: line_h, width: w, x_offset: 0.0 });
-        };
-        for (bi, c) in text.char_indices() {
-            if c == '\n' {
-                let n = out.glyphs.len();
-                finish(&mut out, line_start, n, line_text_start, bi);
-                line_start = n;
-                line_text_start = bi + 1;
-                x = 0.0;
-                prev = None;
-                brk = None;
-                continue;
-            }
-            let c2 = if c == '\t' { ' ' } else { c };
-            let (face, gid) = self.face_for(primary, c2);
-            let font = self.face(face);
-            let k = s.size / font.units_per_em;
-            let mut adv = font.advance(gid) * k + embolden;
-            if c == '\t' {
-                adv *= 4.0;
-            }
-            if let Some((pf, pg)) = prev {
-                if pf == face {
-                    x += font.kerning(pg, gid) * k;
-                }
-            }
-            let space = c2 == ' ';
-            if !space && x + adv > max_w && out.glyphs.len() > line_start {
-                // Wrap: at the last space if there is one, else before this char.
-                let (cut, cut_byte) = brk.unwrap_or((out.glyphs.len(), bi));
-                finish(&mut out, line_start, cut, line_text_start, cut_byte);
-                line_start = cut;
-                line_text_start = cut_byte;
-                let shift = out.glyphs.get(cut).map(|g| g.x).unwrap_or(x);
-                for g in &mut out.glyphs[cut..] {
-                    g.x -= shift;
-                }
-                x -= shift;
-                brk = None;
-            }
-            out.glyphs.push(Glyph { face, id: gid, x, advance: adv, byte: bi, space });
-            x += adv;
-            prev = Some((face, gid));
-            if space {
-                brk = Some((out.glyphs.len(), bi + c.len_utf8()));
-            }
-        }
-        let n = out.glyphs.len();
-        finish(&mut out, line_start, n, line_text_start, text.len());
-        let width = out.lines.iter().map(|l| l.width).fold(0.0, f32::max);
-        out.size = Size::new(width, out.lines.len() as f32 * line_h);
-        if s.align != TextAlign::Start {
-            let box_w = if max_w.is_finite() { max_w } else { width };
-            for li in 0..out.lines.len() {
-                let l = &out.lines[li];
-                let dx = match s.align {
-                    TextAlign::Center => (box_w - l.width) * 0.5,
-                    _ => box_w - l.width,
-                };
-                let r = l.glyphs.clone();
-                for g in &mut out.glyphs[r] {
-                    g.x += dx;
-                }
-                out.lines[li].x_offset = dx;
-            }
-        }
-        out
-    }
-
-    /// Measure without keeping glyphs.
-    pub fn measure(&mut self, text: &str, s: &TextStyle, max_width: Option<f32>) -> Size {
-        self.layout(text, s, max_width).size
-    }
-}
-
-/// One positioned glyph, in logical pixels relative to its line start.
-#[derive(Clone, Copy, Debug)]
-pub struct Glyph {
-    pub face: FaceId,
-    pub id: u16,
-    pub x: f32,
-    pub advance: f32,
-    /// Byte offset of the source character.
-    pub byte: usize,
-    pub space: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Line {
-    pub glyphs: std::ops::Range<usize>,
-    pub text: std::ops::Range<usize>,
-    /// Top of the line box.
-    pub y: f32,
-    pub baseline: f32,
-    pub height: f32,
-    pub width: f32,
-    pub x_offset: f32,
-}
-
-/// Result of [`Fonts::layout`].
-#[derive(Clone, Debug, Default)]
-pub struct TextLayout {
-    pub glyphs: Vec<Glyph>,
-    pub lines: Vec<Line>,
-    pub size: Size,
-    pub synth_bold: bool,
-    pub font_size: f32,
-}
-
-impl TextLayout {
-    /// Byte index of the caret position closest to `p` (layout space).
-    pub fn hit_test(&self, p: Point, text_len: usize) -> usize {
-        if self.lines.is_empty() {
-            return 0;
-        }
-        let li = self.lines.iter().position(|l| p.y < l.y + l.height).unwrap_or(self.lines.len() - 1);
-        let line = &self.lines[li];
-        for g in &self.glyphs[line.glyphs.clone()] {
-            if p.x < g.x + g.advance * 0.5 {
-                return g.byte;
-            }
-        }
-        // After the last glyph: end of this line's text (before a wrap space).
-        if li + 1 < self.lines.len() {
-            line.text.end.min(text_len)
-        } else {
-            text_len
-        }
-    }
-
-    /// Caret position (x, line index) for a byte index.
-    pub fn caret(&self, byte: usize) -> (f32, usize) {
-        for (li, line) in self.lines.iter().enumerate() {
-            let last = li + 1 == self.lines.len();
-            if byte < line.text.end || last || (byte == line.text.end && self.lines[li + 1].text.start > byte) {
-                for g in &self.glyphs[line.glyphs.clone()] {
-                    if g.byte >= byte {
-                        return (g.x, li);
-                    }
-                }
-                let end = self.glyphs[line.glyphs.clone()].last().map(|g| g.x + g.advance).unwrap_or(line.x_offset);
-                return (end, li);
-            }
-        }
-        (0.0, 0)
     }
 }
 

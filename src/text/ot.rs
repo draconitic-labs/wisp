@@ -330,6 +330,66 @@ impl FeatureReq {
     }
 }
 
+/// A set of glyphs that may give false positives but never false
+/// negatives (HarfBuzz's set digest): three 64-bit masks, each indexed by
+/// a different slice of the glyph id. A lookup's digest holds the glyphs
+/// it can start at, so most glyphs are rejected without reading the font.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Digest([u64; 3]);
+
+impl Digest {
+    const SHIFTS: [u32; 3] = [4, 0, 9];
+    const FULL: Digest = Digest([!0; 3]);
+
+    fn add_range(&mut self, a: u16, b: u16) {
+        for (m, s) in self.0.iter_mut().zip(Self::SHIFTS) {
+            let (lo, hi) = (a as u32 >> s, b as u32 >> s);
+            if hi - lo >= 63 {
+                *m = !0;
+            } else {
+                for v in lo..=hi {
+                    *m |= 1 << (v & 63);
+                }
+            }
+        }
+    }
+
+    pub fn may_have(&self, g: u16) -> bool {
+        self.0.iter().zip(Self::SHIFTS).all(|(m, s)| m & (1 << ((g as u32 >> s) & 63)) != 0)
+    }
+
+    /// Add a coverage table's glyphs; `false` if its format is unknown.
+    fn add_coverage(&mut self, d: Data, off: usize) -> bool {
+        let Some(n) = d.u16(off + 2) else { return false };
+        match d.u16(off) {
+            Some(1) => (0..n as usize).filter_map(|i| d.u16(off + 4 + i * 2)).for_each(|g| self.add_range(g, g)),
+            Some(2) => (0..n as usize).filter_map(|i| Some((d.u16(off + 4 + i * 6)?, d.u16(off + 6 + i * 6)?))).for_each(|(a, b)| self.add_range(a, b.max(a))),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The digest of the glyphs a lookup can start at: the union of each
+/// subtable's first coverage (the input coverage of contextual subtables,
+/// the mark coverage of mark attachment).
+fn lookup_digest(d: Data, table: usize, index: u16, which: Table) -> Digest {
+    let Some(lk) = lookup(d, table, index, which) else { return Digest::default() };
+    let mut digest = Digest::default();
+    for &st in &lk.subtables {
+        let format = d.u16(st);
+        let cov = match (which, lk.kind, format) {
+            (Table::Gsub, 5, Some(3)) | (Table::Gpos, 7, Some(3)) => d.off16(st, st + 6),
+            (Table::Gsub, 6, Some(3)) | (Table::Gpos, 8, Some(3)) => d.u16(st + 2).and_then(|bt| d.off16(st, st + 6 + bt as usize * 2)),
+            _ => d.off16(st, st + 2),
+        };
+        if !cov.is_some_and(|c| digest.add_coverage(d, c)) {
+            return Digest::FULL;
+        }
+    }
+    digest
+}
+
 /// A lookup chosen by the plan.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlannedLookup {
@@ -338,6 +398,7 @@ pub(crate) struct PlannedLookup {
     pub auto_zwj: bool,
     pub auto_zwnj: bool,
     pub per_syllable: bool,
+    pub digest: Digest,
 }
 
 /// Lookups to apply, grouped by stage.
@@ -436,7 +497,14 @@ pub(crate) fn plan(d: Data, t: &Tables, which: Table, scripts: &[[u8; 4]], featu
                             p.auto_zwj &= !req.manual_zwj;
                             p.auto_zwnj &= !req.manual_zwnj;
                         }
-                        None => stage.push(PlannedLookup { index: li, mask: req.mask, auto_zwj: !req.manual_zwj, auto_zwnj: !req.manual_zwnj, per_syllable: req.per_syllable }),
+                        None => stage.push(PlannedLookup {
+                            index: li,
+                            mask: req.mask,
+                            auto_zwj: !req.manual_zwj,
+                            auto_zwnj: !req.manual_zwnj,
+                            per_syllable: req.per_syllable,
+                            digest: lookup_digest(d, table, li, which),
+                        }),
                     }
                 }
             }
@@ -674,6 +742,9 @@ pub(crate) fn apply_plan(cx: &mut Ctx, plan: &Plan, buf: &mut Vec<Glyph>, pos: &
 }
 
 fn apply_lookup(cx: &mut Ctx, pl: &PlannedLookup, buf: &mut Vec<Glyph>, pos: &mut Vec<Pos>) {
+    if !buf.iter().any(|g| pl.digest.may_have(g.id)) {
+        return;
+    }
     let Some(lk) = lookup(cx.d, cx.t.table(cx.which), pl.index, cx.which) else { return };
     cx.props = lk.props;
     cx.mask = pl.mask;
@@ -683,7 +754,7 @@ fn apply_lookup(cx: &mut Ctx, pl: &PlannedLookup, buf: &mut Vec<Glyph>, pos: &mu
     if cx.which == Table::Gsub && lk.kind == 8 {
         // Reverse chaining: right to left, in place.
         for i in (0..buf.len()).rev() {
-            if buf[i].mask & pl.mask != 0 && cx.check_glyph_property(&buf[i], lk.props) {
+            if pl.digest.may_have(buf[i].id) && buf[i].mask & pl.mask != 0 && cx.check_glyph_property(&buf[i], lk.props) {
                 for &st in &lk.subtables {
                     if reverse_chain(cx, st, buf, i) {
                         break;
@@ -696,7 +767,7 @@ fn apply_lookup(cx: &mut Ctx, pl: &PlannedLookup, buf: &mut Vec<Glyph>, pos: &mu
     let mut i = 0;
     while i < buf.len() {
         let mut next = None;
-        if buf[i].mask & pl.mask != 0 && cx.check_glyph_property(&buf[i], lk.props) {
+        if pl.digest.may_have(buf[i].id) && buf[i].mask & pl.mask != 0 && cx.check_glyph_property(&buf[i], lk.props) {
             let before = buf.len();
             for &st in &lk.subtables {
                 if let Some(n) = apply_subtable(cx, lk.kind, st, buf, pos, i) {

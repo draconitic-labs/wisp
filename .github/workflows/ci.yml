@@ -28,4 +28,5 @@ jobs:
             form.log
             ax.log
             desk.log
+            notify.log
             shots/

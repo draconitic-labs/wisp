@@ -202,12 +202,31 @@ mod probe {
                 post::mouse(post::LEFT_DRAGGED, post::CGPoint { x: from.x + 10.0 * i as f64, y: from.y });
                 pause(30);
             }
-            // AppKit asks again while the pointer rests, by when the app
-            // has answered.
-            pause(1000);
+            pause(500);
             post::mouse(post::LEFT_UP, post::CGPoint { x: from.x + 200.0, y: from.y });
             pause(1000);
         }
+        // Out of the window, where AppKit's dragging session takes it, and
+        // back in to drop. The window spans 200 points either side of the
+        // centre.
+        println!("driver: drag text out and back");
+        send(Cmd::Accept(true));
+        let from = post::CGPoint { x: c.x - 100.0, y: c.y };
+        post::mouse(post::MOUSE_MOVED, from);
+        pause(200);
+        post::mouse(post::LEFT_DOWN, from);
+        pause(300);
+        send(Cmd::Drag(DragData::Text("round trip".into())));
+        pause(300);
+        let path = (1..=20).map(|i| from.x + 18.0 * i as f64).chain((1..=12).map(|i| from.x + 360.0 - 20.0 * i as f64));
+        for x in path {
+            post::mouse(post::LEFT_DRAGGED, post::CGPoint { x, y: from.y });
+            pause(40);
+        }
+        // AppKit asks again while the pointer rests.
+        pause(1000);
+        post::mouse(post::LEFT_UP, post::CGPoint { x: from.x + 120.0, y: from.y });
+        pause(1000);
         println!("driver: wake");
         waker();
         pause(500);

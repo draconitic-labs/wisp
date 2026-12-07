@@ -5,9 +5,17 @@
 //! AppKit asks a destination for its answer at once, while the app answers
 //! a `DragOver` later, so each answer is the app's word on the position
 //! before; AppKit asks again while the pointer rests, which catches up.
+//!
+//! A drag the app starts is followed by the backend itself while the
+//! pointer stays in the window, so the app answers as the drag goes. When
+//! the pointer leaves, AppKit's dragging session takes the drag, and runs it
+//! in a loop of its own inside the backend's wait: the app hears of it only
+//! after the drop. Over the app's own windows that session's drag is then
+//! taken provisionally, and the drop goes to the widget that took the last
+//! position, or to none; the source is told the drop was taken either way.
 
 use super::objc::*;
-use super::{CFRelease, CGColorSpaceCreateWithName, CGColorSpaceRelease, CGDataProviderCreateWithCFData, CGDataProviderRelease, CGImageCreate, CGImageRelease, CFDataCreate, BYTE_ORDER_32_LITTLE, NSPasteboardTypeString, app, kCGColorSpaceSRGB, push, wake, with, with_win};
+use super::{CFRelease, CGColorSpaceCreateWithName, CGColorSpaceRelease, CGDataProviderCreateWithCFData, CGDataProviderRelease, CGImageCreate, CGImageRelease, CFDataCreate, BYTE_ORDER_32_LITTLE, LEFT_MOUSE_DRAGGED, LEFT_MOUSE_UP, NSPasteboardTypeString, app, kCGColorSpaceSRGB, location, push, show_cursor, wake, with, with_win};
 use crate::event::{DragData, DragKind};
 use crate::geom::Point;
 use crate::platform::{Handle, PlatformEvent};
@@ -40,6 +48,123 @@ pub(super) struct DropState {
 impl DropState {
     pub(super) fn answer(&mut self, accept: bool) {
         self.accept = accept;
+    }
+}
+
+/// A drag the app started (one at a time).
+pub(super) struct OwnDrag {
+    view: usize,
+    data: DragData,
+    /// AppKit's dragging session has it.
+    handed: bool,
+}
+
+/// Whether AppKit's dragging session carries a drag of the app's own.
+fn own_session() -> bool {
+    with(|s| s.drag.as_ref().is_some_and(|d| d.handed))
+}
+
+/// Start dragging `data` out of `view`, from the button still held. False
+/// when a drag is already going.
+pub(super) fn begin(view: Id, data: DragData) -> bool {
+    if with(|s| s.drag.is_some()) {
+        return false;
+    }
+    let kind = data.kind();
+    let started = with_win(view, |w, events| {
+        w.drop = DropState { kind: Some(kind), at: Some(w.pointer), accept: false };
+        events.push(PlatformEvent::DragOver(view as Handle, w.pointer, kind));
+    });
+    if started.is_none() {
+        return false;
+    }
+    with(|s| s.drag = Some(OwnDrag { view: view as usize, data, handed: false }));
+    true
+}
+
+/// The app's answer while the backend follows its drag: the cursor shows it.
+pub(super) fn answered(view: Id, accept: bool) {
+    if with(|s| s.drag.as_ref().is_some_and(|d| d.view == view as usize && !d.handed)) {
+        let _pool = Pool::new();
+        // SAFETY: both are NSCursor class methods returning shared cursors.
+        unsafe {
+            let c: Id = if accept { send!(class(c"NSCursor"), c"dragCopyCursor") } else { send!(class(c"NSCursor"), c"arrowCursor") };
+            call!(c, c"set");
+        }
+    }
+}
+
+/// A mouse event of `view` while the backend follows the app's drag from
+/// it: true when the drag took it.
+pub(super) fn own_mouse(view: Id, ty: usize, e: Id) -> bool {
+    if !with(|s| s.drag.as_ref().is_some_and(|d| d.view == view as usize && !d.handed)) {
+        return false;
+    }
+    let pos = location(view, e);
+    match ty {
+        LEFT_MOUSE_UP => finish(view, pos, true),
+        LEFT_MOUSE_DRAGGED => {
+            let inside = with_win(view, |w, _| pos.x >= 0.0 && pos.y >= 0.0 && (pos.x as f64) < w.size.0 && (pos.y as f64) < w.size.1);
+            if inside == Some(true) {
+                with_win(view, |w, events| {
+                    if let Some(kind) = w.drop.kind {
+                        if w.drop.at != Some(pos) {
+                            w.drop.at = Some(pos);
+                            events.push(PlatformEvent::DragOver(view as Handle, pos, kind));
+                        }
+                    }
+                });
+            } else {
+                hand_over(view, pos, e);
+            }
+        }
+        // Other buttons and the pointer's entering and leaving.
+        _ => {}
+    }
+    true
+}
+
+/// Escape while the backend follows the app's drag: true when it was one.
+pub(super) fn own_escape(view: Id) -> bool {
+    if !with(|s| s.drag.as_ref().is_some_and(|d| d.view == view as usize && !d.handed)) {
+        return false;
+    }
+    let at = with_win(view, |w, _| w.pointer).unwrap_or(Point::ZERO);
+    finish(view, at, false);
+    true
+}
+
+/// The drag the backend follows ends at `pos`: dropped there when `drop`
+/// and the app took the last position, otherwise not.
+fn finish(view: Id, pos: Point, drop: bool) {
+    let data = with(|s| s.drag.take()).map(|d| d.data);
+    let (state, cursor) = with_win(view, |w, _| (std::mem::take(&mut w.drop), w.cursor)).unwrap_or_default();
+    let took = drop && state.accept && state.kind.is_some();
+    match data {
+        Some(d) if took => push(view, PlatformEvent::Drop(view as Handle, pos, d)),
+        _ if state.at.is_some() => push(view, PlatformEvent::DragLeave(view as Handle)),
+        _ => {}
+    }
+    push(view, PlatformEvent::DragEnded(view as Handle, took));
+    let _pool = Pool::new();
+    show_cursor(cursor);
+}
+
+/// The pointer left the window during the app's drag: AppKit's dragging
+/// session takes it from `e`, the mouse event that left.
+fn hand_over(view: Id, pos: Point, e: Id) {
+    leave(view);
+    let data = with(|s| {
+        s.drag.as_mut().map(|d| {
+            d.handed = true;
+            d.data.clone()
+        })
+    });
+    if let Some(data) = data {
+        if !start(view, pos, data, e) {
+            with(|s| s.drag = None);
+            push(view, PlatformEvent::DragEnded(view as Handle, false));
+        }
     }
 }
 
@@ -129,6 +254,7 @@ fn answer(view: Id, info: Id) -> usize {
     }
     // SAFETY: a live dragging info.
     let allowed: usize = unsafe { send!(info, c"draggingSourceOperationMask") };
+    let take = take || (own_session() && with_win(view, |w, _| w.drop.kind.is_some()) == Some(true));
     if take && allowed & DRAG_COPY != 0 { DRAG_COPY } else { DRAG_NONE }
 }
 
@@ -158,7 +284,8 @@ extern "C" fn exited(this: Id, _sel: Sel, _info: Id) {
 }
 
 extern "C" fn prepare(this: Id, _sel: Sel, _info: Id) -> Bool {
-    if with_win(this, |w, _| w.drop.accept && w.drop.kind.is_some()) == Some(true) {
+    let own = own_session();
+    if with_win(this, |w, _| (own || w.drop.accept) && w.drop.kind.is_some()) == Some(true) {
         YES
     } else {
         leave(this);
@@ -168,8 +295,9 @@ extern "C" fn prepare(this: Id, _sel: Sel, _info: Id) -> Bool {
 
 extern "C" fn perform(this: Id, _sel: Sel, info: Id) -> Bool {
     let state = with_win(this, |w, _| std::mem::take(&mut w.drop)).unwrap_or_default();
+    let own = own_session();
     let got = match state.kind {
-        Some(kind) if state.accept => read(info, kind),
+        Some(kind) if state.accept || own => read(info, kind),
         _ => None,
     };
     let took = got.is_some();
@@ -211,18 +339,14 @@ fn read(info: Id, kind: DragKind) -> Option<DragData> {
     }
 }
 
-/// Start dragging `data` out of `view`, from the mouse-down that is still
-/// held. False when AppKit started nothing.
-pub(super) fn start(view: Id, at: Point, data: DragData) -> bool {
-    let down = with(|s| s.last_down);
-    if down == 0 {
-        return false;
-    }
+/// Start AppKit's dragging session for `data`, from the mouse event `e`,
+/// with its images about `at`. False when AppKit started nothing.
+fn start(view: Id, at: Point, data: DragData, e: Id) -> bool {
     let (x, y) = (at.x as f64, at.y as f64);
     let _pool = Pool::new();
-    // SAFETY: on the main thread (the backend's) with a pool; `down` is the
-    // retained mouse-down. Every object made is autoreleased, and retained
-    // by what takes it.
+    // SAFETY: on the main thread (the backend's) with a pool; `e` is the
+    // live mouse event being handled. Every object made is autoreleased, and
+    // retained by what takes it.
     unsafe {
         let item = |writer: Id, image: Id, frame: NSRect| -> Id {
             let it: Id = send!(class(c"NSDraggingItem"), c"alloc");
@@ -252,7 +376,7 @@ pub(super) fn start(view: Id, at: Point, data: DragData) -> bool {
         if items.is_empty() {
             return false;
         }
-        let session: Id = send!(view, c"beginDraggingSessionWithItems:event:source:", ns_array(&items), down as Id, view);
+        let session: Id = send!(view, c"beginDraggingSessionWithItems:event:source:", ns_array(&items), e, view);
         !session.is_null()
     }
 }
@@ -287,6 +411,7 @@ extern "C" fn source_mask(_this: Id, _sel: Sel, _session: Id, _context: isize) -
 }
 
 extern "C" fn session_ended(this: Id, _sel: Sel, _session: Id, _at: NSPoint, operation: usize) {
+    with(|s| s.drag = None);
     push(this, PlatformEvent::DragEnded(this as Handle, operation != DRAG_NONE));
     wake(app());
 }

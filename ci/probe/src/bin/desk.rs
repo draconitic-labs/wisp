@@ -126,7 +126,9 @@ mod desk {
             post::key(post::RETURN, 0);
             pause(1500);
             shot("5-open-panel-picked");
-            post::key(post::RETURN, 0);
+            // Return does not reach the panel's Open button after Go to
+            // Folder (seen on macOS 15), so press it as VoiceOver would.
+            println!("driver: press Open: {}", ax::press_button("Open"));
         };
         println!("open: {}", with_keys("5-open-panel", open, pick, ret));
         println!("open cancelled: {}", with_keys("5-open-panel-again", open, esc, esc));
@@ -143,6 +145,96 @@ mod desk {
         pause(3000);
         shot("7-opened");
         send(Cmd::Quit);
+    }
+
+    /// A button of this app's focused window, pressed through the
+    /// accessibility API (AXUIElement.h, macOS 11.3 SDK).
+    mod ax {
+        use std::ffi::c_void;
+        use std::ptr::null;
+
+        type Ref = *const c_void;
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXUIElementCreateApplication(pid: i32) -> Ref;
+            fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
+            fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, len: isize, encoding: u32, external: u8) -> Ref;
+            fn CFArrayGetCount(a: Ref) -> isize;
+            fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
+            fn CFEqual(a: Ref, b: Ref) -> u8;
+            fn CFRelease(r: Ref);
+        }
+
+        /// A Core Foundation object this module owns, released when dropped.
+        struct Cf(Ref);
+
+        impl Drop for Cf {
+            fn drop(&mut self) {
+                // SAFETY: an object this module created or copied.
+                unsafe { CFRelease(self.0) }
+            }
+        }
+
+        fn string(s: &str) -> Cf {
+            // SAFETY: UTF-8 bytes, copied.
+            Cf(unsafe { CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) })
+        }
+
+        fn attr(el: &Cf, name: &str) -> Result<Cf, i32> {
+            let mut out = null();
+            // SAFETY: a live element and attribute name; the copy is ours.
+            match unsafe { AXUIElementCopyAttributeValue(el.0, string(name).0, &mut out) } {
+                0 if !out.is_null() => Ok(Cf(out)),
+                e => Err(e),
+            }
+        }
+
+        fn is(v: &Cf, s: &str) -> bool {
+            // SAFETY: two live objects.
+            unsafe { CFEqual(v.0, string(s).0) != 0 }
+        }
+
+        /// The first button titled `title` under `el`, depth first.
+        fn find(el: &Cf, title: &str, depth: u32) -> Option<Cf> {
+            let kids = attr(el, "AXChildren").ok()?;
+            // SAFETY: AXChildren is an array of elements, each retained
+            // here for the `Cf` that releases it.
+            let kids: Vec<Cf> = (0..unsafe { CFArrayGetCount(kids.0) }).map(|i| Cf(unsafe { super::post::retain(CFArrayGetValueAtIndex(kids.0, i)) })).collect();
+            for k in kids {
+                let button = attr(&k, "AXRole").is_ok_and(|r| is(&r, "AXButton")) && attr(&k, "AXTitle").is_ok_and(|t| is(&t, title));
+                if button {
+                    return Some(k);
+                }
+                if depth > 0
+                    && let Some(b) = find(&k, title, depth - 1)
+                {
+                    return Some(b);
+                }
+            }
+            None
+        }
+
+        /// Press the focused window's button titled `title`; what happened.
+        pub fn press_button(title: &str) -> String {
+            // SAFETY: creates an element for this process.
+            let app = Cf(unsafe { AXUIElementCreateApplication(std::process::id() as i32) });
+            let win = match attr(&app, "AXFocusedWindow") {
+                Ok(w) => w,
+                Err(e) => return format!("no focused window (error {e})"),
+            };
+            let Some(b) = find(&win, title, 12) else { return format!("no button titled {title}") };
+            // SAFETY: a live element and action name.
+            match unsafe { AXUIElementPerformAction(b.0, string("AXPress").0) } {
+                0 => "pressed".into(),
+                e => format!("error {e}"),
+            }
+        }
     }
 
     /// Keys through Core Graphics (CGEvent.h, macOS 11.3 SDK), posted where
@@ -170,6 +262,16 @@ mod desk {
         #[link(name = "CoreFoundation", kind = "framework")]
         unsafe extern "C" {
             fn CFRelease(r: Ref);
+            fn CFRetain(r: Ref) -> Ref;
+        }
+
+        /// Retain a Core Foundation object.
+        ///
+        /// # Safety
+        /// `r` is a live object.
+        pub unsafe fn retain(r: Ref) -> Ref {
+            // SAFETY: as the caller vouches.
+            unsafe { CFRetain(r) }
         }
 
         /// Press and release a key with these modifiers, or type `text`.

@@ -5,6 +5,40 @@ on:
   pull_request:
 
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Screen reader check
+        shell: powershell
+        run: ./ci/windows.ps1
+      - name: Keep the check's logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-uia
+          path: |
+            uia.log
+            form.log
+            form-err.log
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 20
@@ -28,5 +62,4 @@ jobs:
             form.log
             ax.log
             desk.log
-            notify.log
             shots/

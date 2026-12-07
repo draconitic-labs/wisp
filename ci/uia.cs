@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 
 public static class WispUia
 {
@@ -229,7 +230,7 @@ public static class WispUia
         Check("focus the password field", Soon(() => AutomationElement.FocusedElement == secret), "focus is on " + Describe(AutomationElement.FocusedElement));
         Type("pw");
         var hidden = (ValuePattern)Pattern(secret, ValuePattern.Pattern);
-        Check("a password reads as bullets", hidden != null && Soon(() => hidden.Current.Value == "••"), hidden == null ? "no value" : "\"" + hidden.Current.Value + "\"");
+        Check("a password reads as bullets", hidden != null && Soon(() => hidden.Current.Value == "\u2022\u2022"), hidden == null ? "no value" : "\"" + hidden.Current.Value + "\"");
 
         // The element at a point.
         var r = check.Current.BoundingRectangle;

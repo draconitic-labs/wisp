@@ -232,9 +232,12 @@ unsafe fn panel(d: &FileDialog, save: bool) -> Id {
     // autoreleased.
     unsafe {
         let p: Id = if save { send!(class(c"NSSavePanel"), c"savePanel") } else { send!(class(c"NSOpenPanel"), c"openPanel") };
-        // Panels show their message, and not their title, since macOS 11.
+        // A save panel shows its title; an open panel shows only its
+        // message (macOS 15), so it gets the title as that too.
         call!(p, c"setTitle:", ns_string(&d.title));
-        call!(p, c"setMessage:", ns_string(&d.title));
+        if !save {
+            call!(p, c"setMessage:", ns_string(&d.title));
+        }
         if let Some(l) = &d.accept_label {
             call!(p, c"setPrompt:", ns_string(l));
         }

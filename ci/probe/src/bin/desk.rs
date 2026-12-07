@@ -71,8 +71,10 @@ mod desk {
     }
 
     /// Run `f` on a thread of its own, as an app's background task would,
-    /// and press keys while it waits; its result, or a timeout.
-    fn with_keys<T: Send + 'static + std::fmt::Debug>(name: &str, f: impl FnOnce() -> T + Send + 'static, keys: impl FnOnce()) -> String {
+    /// and press keys while it waits; its result, or a timeout. If 5 s pass
+    /// without one, `again` is pressed, up to 3 times, and the result says
+    /// so.
+    fn with_keys<T: Send + 'static + std::fmt::Debug>(name: &str, f: impl FnOnce() -> T + Send + 'static, keys: impl FnOnce(), again: impl Fn()) -> String {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
@@ -80,10 +82,18 @@ mod desk {
         pause(2500);
         shot(name);
         keys();
-        match rx.recv_timeout(Duration::from_secs(20)) {
-            Ok(r) => format!("{r:?}"),
-            Err(_) => "timed out".into(),
+        for n in 0..=3 {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(r) if n == 0 => return format!("{r:?}"),
+                Ok(r) => return format!("{r:?} (pressed again {n} times)"),
+                Err(_) if n < 3 => {
+                    shot(&format!("{name}-still-open-{}", n + 1));
+                    again();
+                }
+                Err(_) => {}
+            }
         }
+        "timed out".into()
     }
 
     fn driver(tx: Sender<Cmd>, waker: Waker) {
@@ -101,8 +111,10 @@ mod desk {
         shot("3-notification");
 
         let save = || FileDialog::new().title("Save the probe's file").folder(DIR).file_name("saved.txt").filter("Text", &["*.txt"]).save();
-        println!("save: {}", with_keys("4-save-panel", save, || post::key(post::RETURN, 0)));
-        println!("save cancelled: {}", with_keys("4-save-panel-again", save, || post::key(post::ESCAPE, 0)));
+        let ret = || post::key(post::RETURN, 0);
+        let esc = || post::key(post::ESCAPE, 0);
+        println!("save: {}", with_keys("4-save-panel", save, ret, ret));
+        println!("save cancelled: {}", with_keys("4-save-panel-again", save, esc, esc));
 
         let open = || FileDialog::new().title("Open the probe's file").folder(DIR).filter("Text", &["*.txt"]).open();
         let pick = || {
@@ -116,13 +128,13 @@ mod desk {
             shot("5-open-panel-picked");
             post::key(post::RETURN, 0);
         };
-        println!("open: {}", with_keys("5-open-panel", open, pick));
-        println!("open cancelled: {}", with_keys("5-open-panel-again", open, || post::key(post::ESCAPE, 0)));
+        println!("open: {}", with_keys("5-open-panel", open, pick, ret));
+        println!("open cancelled: {}", with_keys("5-open-panel-again", open, esc, esc));
 
         send(Cmd::ModalOpen);
         pause(2500);
         shot("6-modal-panel");
-        post::key(post::ESCAPE, 0);
+        esc();
         pause(1500);
 
         println!("open missing file: {:?}", open_uri(&format!("{DIR}/missing.txt")).map_err(|e| e.kind()));

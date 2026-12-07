@@ -1,0 +1,33 @@
+[package]
+name = "wisp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A native desktop app framework in pure Rust with zero dependencies: its own windowing, renderer, text engine and widgets."
+license = "MIT"
+readme = "README.md"
+keywords = ["gui", "desktop", "native", "wayland", "x11"]
+categories = ["gui"]
+
+# Deliberately empty. Every piece (Wayland and X11 wire protocols, rasterizer,
+# TrueType parser, PNG codec, layout, widgets, D-Bus) is written in this crate.
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Smallest binaries: `cargo build --profile tiny`.
+[profile.tiny]
+inherits = "release"
+opt-level = "s"

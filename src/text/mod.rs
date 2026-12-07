@@ -1,7 +1,10 @@
 //! Fonts, text layout and glyph rasterization.
 
 pub mod bidi;
+mod indic;
+pub(crate) mod ot;
 pub mod segment;
+pub mod shape;
 pub mod ttf;
 pub mod unicode;
 pub(crate) mod unicode_data;

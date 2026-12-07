@@ -77,6 +77,8 @@ pub struct Font {
     num_hmetrics: u16,
     cmap: Cmap,
     kern: HashMap<u32, i16>,
+    /// Offsets of the OpenType layout tables (0 when absent).
+    pub(crate) ot: super::ot::Tables,
 }
 
 impl std::fmt::Debug for Font {
@@ -176,6 +178,8 @@ impl Font {
         if let Some((k, _)) = find_table(r, base, b"kern") {
             parse_kern(r, k, &mut kern);
         }
+        let at = |t: &[u8; 4]| find_table(r, base, t).map_or(0, |(o, _)| o);
+        let ot = super::ot::Tables { gdef: at(b"GDEF"), gsub: at(b"GSUB"), gpos: at(b"GPOS") };
 
         Ok(Font {
             data: Cow::Borrowed(&[]),
@@ -190,11 +194,22 @@ impl Font {
             num_hmetrics,
             cmap,
             kern,
+            ot,
         })
     }
 
     fn r(&self) -> Reader<'_> {
         Reader(&self.data)
+    }
+
+    /// The font file's bytes (offsets in [`super::ot::Tables`] index them).
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Whether the font has legacy `kern` pairs.
+    pub(crate) fn has_kern_table(&self) -> bool {
+        !self.kern.is_empty()
     }
 
     /// Glyph for a character, or `None` if the font lacks it.

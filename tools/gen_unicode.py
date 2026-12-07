@@ -111,15 +111,20 @@ d = [(a, b, bca[v]) for a, b, v in d]
 tables["BIDI_CLASS"] = ranges(fill(0, [d, data], bidi_idx))
 
 # General category, reduced to what the text code distinguishes: marks,
-# format characters, separators and controls. Everything else is "Other".
-GC = ["Other", "Mn", "Mc", "Me", "Zs", "Zl", "Zp", "Cc", "Cf"]
+# format characters, separators, controls, letters ("L") and code points
+# with no character ("Cn": unassigned, private use, surrogates). Numbers,
+# punctuation and symbols are "Other".
+GC = ["Other", "Mn", "Mc", "Me", "Zs", "Zl", "Zp", "Cc", "Cf", "L", "Cn"]
 gc_idx = emit_enum("GC", GC)
-gc_map = {k: 0 for k in ["Lu", "Ll", "Lt", "Lm", "Lo", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf",
-                         "Po", "Sm", "Sc", "Sk", "So", "Cs", "Co", "Cn"]}
+gc_map = {k: 0 for k in ["Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So"]}
 for k in GC[1:]:
     gc_map[k] = gc_idx[k]
+for k in ["Lu", "Ll", "Lt", "Lm", "Lo"]:
+    gc_map[k] = gc_idx["L"]
+for k in ["Cs", "Co"]:
+    gc_map[k] = gc_idx["Cn"]
 _, data = read_prop("extracted/DerivedGeneralCategory.txt")
-gc_arr = fill(0, [data], gc_map)
+gc_arr = fill(gc_idx["Cn"], [data], gc_map)
 tables["GENERAL_CATEGORY"] = ranges(gc_arr)
 
 # Joining_Type. Value 0 means "derived": Transparent for Mn, Me and Cf,
@@ -220,7 +225,11 @@ tables["LINE_BREAK"] = ranges(fill(0, [d, data], lb_map))
 # to the blocks the Indic shaper handles: Devanagari through Malayalam,
 # Vedic Extensions, Common Indic Number Forms, Devanagari Extended and the
 # dotted circle.
-INDIC_BLOCKS = [(0x0900, 0x0DFF), (0x1CD0, 0x1CFF), (0xA830, 0xA83F), (0xA8E0, 0xA8FF), (0x25CC, 0x25CC)]
+# The Indic properties are kept for the blocks the Indic shaper reads them
+# from: the Indic scripts, Vedic signs, and the Latin-1 and punctuation
+# characters (digits, NBSP, joiners, dashes, superscripts) that take part in
+# Indic syllables.
+INDIC_BLOCKS = [(0x0000, 0x00FF), (0x0900, 0x0DFF), (0x1CD0, 0x1CFF), (0x2000, 0x209F), (0xA830, 0xA83F), (0xA8E0, 0xA8FF), (0x25CC, 0x25CC)]
 
 
 def indic(path, other):
@@ -253,6 +262,30 @@ for ln in lines("DerivedCoreProperties.txt"):
             dicp[-1] = (dicp[-1][0], b)
         else:
             dicp.append((a, b))
+
+# Canonical decompositions (one step each), packed as cp << 42 | a << 21 | b
+# with b = 0 for singletons. Bit 63 marks entries excluded from composition
+# (composition exclusions, singletons and non-starter decompositions).
+ccc_of = {}
+for cp, v in [(c, v) for a, b, v in read_prop("extracted/DerivedCombiningClass.txt")[1] for c in range(a, b + 1)]:
+    ccc_of[cp] = int(v)
+exclusions = set()
+for ln in lines("CompositionExclusions.txt"):
+    ln = ln.split("#", 1)[0].strip()
+    if ln:
+        a, b = parse_range(ln.split()[0])
+        exclusions.update(range(a, b + 1))
+decomp = []
+for ln in lines("UnicodeData.txt"):
+    f = ln.split(";")
+    if len(f) < 6 or not f[5] or f[5].startswith("<"):
+        continue
+    cp = int(f[0], 16)
+    parts = [int(x, 16) for x in f[5].split()]
+    a, b = parts[0], parts[1] if len(parts) > 1 else 0
+    excluded = cp in exclusions or b == 0 or ccc_of.get(cp, 0) != 0 or ccc_of.get(a, 0) != 0
+    decomp.append((excluded << 63) | (cp << 42) | (a << 21) | b)
+decomp.sort(key=lambda v: (v >> 42) & 0x1FFFFF)
 
 # Brackets and mirroring.
 brackets = []
@@ -304,6 +337,11 @@ out.append(f"pub(crate) static DEFAULT_IGNORABLE: [(u32, u32); {len(dicp)}] = [\
 for i in range(0, len(dicp), 6):
     out.append("    " + ", ".join(f"(0x{a:04x}, 0x{b:04x})" for a, b in dicp[i:i + 6]) + ",\n")
 out.append("];\n\n")
+out.append(f"pub(crate) static DECOMPOSITIONS: [u64; {len(decomp)}] = [\n")
+for i in range(0, len(decomp), 6):
+    out.append("    " + ", ".join(f"0x{v:016x}" for v in decomp[i:i + 6]) + ",\n")
+out.append("];\n\n")
+total += len(decomp) * 8
 out.append(f"pub(crate) static MIRRORS: [(u32, u32); {len(mirrors)}] = [\n")
 for i in range(0, len(mirrors), 6):
     out.append("    " + ", ".join(f"(0x{a:04x}, 0x{b:04x})" for a, b in mirrors[i:i + 6]) + ",\n")

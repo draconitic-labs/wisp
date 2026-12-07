@@ -80,7 +80,7 @@ pub fn mirror(c: char) -> Option<char> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Category {
-    /// Letters, numbers, punctuation, symbols and unassigned code points.
+    /// Numbers, punctuation and symbols.
     Other,
     NonspacingMark,
     SpacingMark,
@@ -90,12 +90,15 @@ pub enum Category {
     ParagraphSeparator,
     Control,
     Format,
+    Letter,
+    /// Unassigned, private use and surrogate code points.
+    Unassigned,
 }
 
 impl Category {
     pub fn of(c: char) -> Category {
         use Category::*;
-        const ALL: [Category; 9] = [Other, NonspacingMark, SpacingMark, EnclosingMark, SpaceSeparator, LineSeparator, ParagraphSeparator, Control, Format];
+        const ALL: [Category; 11] = [Other, NonspacingMark, SpacingMark, EnclosingMark, SpaceSeparator, LineSeparator, ParagraphSeparator, Control, Format, Letter, Unassigned];
         ALL[lookup(&d::GENERAL_CATEGORY, c as u32) as usize]
     }
     pub fn is_mark(self) -> bool {
@@ -299,6 +302,87 @@ pub fn is_default_ignorable(c: char) -> bool {
     d::DEFAULT_IGNORABLE.get(i).is_some_and(|r| r.0 <= c)
 }
 
+/// One step of canonical decomposition: `c` to `(a, b)`, with `b` absent
+/// for singleton decompositions. Hangul syllables decompose algorithmically.
+pub fn decompose(c: char) -> Option<(char, Option<char>)> {
+    let cp = c as u32;
+    if (HANGUL_S..HANGUL_S + 11172).contains(&cp) {
+        let s = cp - HANGUL_S;
+        let t = s % 28;
+        let (a, b) = if t != 0 { (cp - t, 0x11a7 + t) } else { (0x1100 + s / 588, 0x1161 + (s % 588) / 28) };
+        return Some((char::from_u32(a)?, char::from_u32(b)));
+    }
+    let i = d::DECOMPOSITIONS.partition_point(|&e| ((e >> 42) & 0x1f_ffff) < cp as u64);
+    let e = *d::DECOMPOSITIONS.get(i)?;
+    if (e >> 42) & 0x1f_ffff != cp as u64 {
+        return None;
+    }
+    let b = (e & 0x1f_ffff) as u32;
+    Some((char::from_u32(((e >> 21) & 0x1f_ffff) as u32)?, if b == 0 { None } else { char::from_u32(b) }))
+}
+
+const HANGUL_S: u32 = 0xac00;
+
+/// Canonical composition of a pair into a primary composite.
+pub fn compose(a: char, b: char) -> Option<char> {
+    let (a, b) = (a as u32, b as u32);
+    if (0x1100..0x1113).contains(&a) && (0x1161..0x1176).contains(&b) {
+        return char::from_u32(HANGUL_S + ((a - 0x1100) * 21 + (b - 0x1161)) * 28);
+    }
+    if (HANGUL_S..HANGUL_S + 11172).contains(&a) && (a - HANGUL_S) % 28 == 0 && (0x11a8..0x11c3).contains(&b) {
+        return char::from_u32(a + (b - 0x11a7));
+    }
+    let key = (a as u64) << 21 | b as u64;
+    d::DECOMPOSITIONS.iter().find(|&&e| e >> 63 == 0 && e & 0x3ff_ffff_ffff == key).and_then(|&e| char::from_u32(((e >> 42) & 0x1f_ffff) as u32))
+}
+
+/// Combining class as shapers use it: some classes are renumbered so that
+/// marks sort into the order fonts expect (Hebrew and Arabic points, Telugu
+/// length marks, Thai and Tibetan vowels), as HarfBuzz does.
+pub fn modified_combining_class(c: char) -> u8 {
+    match c as u32 {
+        0x1a60 | 0x0fc6 => return 254,
+        0x0f39 => return 127,
+        _ => {}
+    }
+    let ccc = combining_class(c);
+    match ccc {
+        10 => 22,
+        11 => 15,
+        12 => 16,
+        13 => 17,
+        14 => 23,
+        15 => 18,
+        16 => 19,
+        17 => 20,
+        18 => 21,
+        19 => 14,
+        20 => 24,
+        21 => 12,
+        22 => 25,
+        23 => 13,
+        24 => 10,
+        25 => 11,
+        26 => 26,
+        27 => 28,
+        28 => 29,
+        29 => 30,
+        30 => 31,
+        31 => 32,
+        32 => 33,
+        33 => 27,
+        34 => 34,
+        35 => 35,
+        36 => 36,
+        84 => 4,
+        91 => 5,
+        103 => 3,
+        130 => 132,
+        132 => 131,
+        _ => ccc,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +406,14 @@ mod tests {
         assert_eq!(Script::of('1'), Script::COMMON);
         assert_eq!(Script::of('\u{0301}'), Script::INHERITED);
         assert_eq!(Script::DEVANAGARI.ot_tags()[0], *b"dev2");
+        assert_eq!(decompose('é'), Some(('e', Some('\u{301}'))));
+        assert_eq!(decompose('\u{0958}'), Some(('\u{0915}', Some('\u{093c}'))));
+        assert_eq!(compose('e', '\u{301}'), Some('é'));
+        // Composition exclusions do not recompose.
+        assert_eq!(compose('\u{0915}', '\u{093c}'), None);
+        assert_eq!(decompose('한'), Some(('하', Some('\u{11ab}'))));
+        assert_eq!(compose('하', '\u{11ab}'), Some('한'));
+        assert_eq!(compose('\u{1112}', '\u{1161}'), Some('하'));
         assert_eq!(Joining::of('ب'), Joining::D);
         assert_eq!(Joining::of('ا'), Joining::R);
         assert_eq!(Joining::of('\u{064e}'), Joining::T);

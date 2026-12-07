@@ -1,6 +1,7 @@
 //! Fonts, text layout and glyph rasterization.
 
 pub mod bidi;
+mod cff;
 mod indic;
 mod layout;
 pub(crate) mod ot;
@@ -9,6 +10,7 @@ pub mod shape;
 pub mod ttf;
 pub mod unicode;
 pub(crate) mod unicode_data;
+mod var;
 
 use crate::geom::Point;
 use crate::render::raster::rasterize_mask;
@@ -165,11 +167,11 @@ const SCRIPT_FONTS: &[(&[u8; 4], &[&str])] = &[
     (b"Cyrl", &["DejaVuSans.ttf", "segoeui.ttf"]),
     (b"Armn", &["DejaVuSans.ttf", "segoeui.ttf"]),
     (b"Geor", &["DejaVuSans.ttf", "segoeui.ttf"]),
-    (b"Hani", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "wqy-zenhei.ttc", "msyh.ttc", "msgothic.ttc", "simsun.ttc", "PingFang.ttc"]),
-    (b"Hira", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
-    (b"Kana", &["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
-    (b"Bopo", &["DroidSansFallbackFull.ttf", "msjh.ttc", "PingFang.ttc"]),
-    (b"Hang", &["DroidSansFallbackFull.ttf", "wqy-microhei.ttc", "malgun.ttf", "AppleSDGothicNeo.ttc"]),
+    (b"Hani", &["NotoSansCJK-VF.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf", "DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "wqy-zenhei.ttc", "msyh.ttc", "msgothic.ttc", "simsun.ttc", "PingFang.ttc"]),
+    (b"Hira", &["NotoSansCJK-VF.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf", "DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
+    (b"Kana", &["NotoSansCJK-VF.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf", "DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "wqy-microhei.ttc", "msgothic.ttc", "YuGothR.ttc", "PingFang.ttc"]),
+    (b"Bopo", &["NotoSansCJK-VF.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKtc-Regular.otf", "DroidSansFallbackFull.ttf", "msjh.ttc", "PingFang.ttc"]),
+    (b"Hang", &["NotoSansCJK-VF.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKkr-Regular.otf", "DroidSansFallbackFull.ttf", "wqy-microhei.ttc", "malgun.ttf", "AppleSDGothicNeo.ttc"]),
 ];
 
 /// How well a font file name suits a script (lower is better): Noto Sans,
@@ -235,7 +237,7 @@ fn index_font_files() -> HashMap<String, PathBuf> {
                 stack.push(p);
             } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".ttf") || lower.ends_with(".ttc") {
+                if lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf") || lower.ends_with(".otc") {
                     out.entry(lower).or_insert(p);
                 }
             }

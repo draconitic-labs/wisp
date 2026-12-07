@@ -19,7 +19,8 @@ try {
 }
 Stop-Process -Id $form.Id -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
-[WispUia]::Lines | Tee-Object -FilePath uia.log
+[WispUia]::Lines
+[IO.File]::WriteAllLines("$PWD\uia.log", [WispUia]::Lines)
 Get-Content form.log, form-err.log
 
 # What the app was told; a password is never printed, only its length.

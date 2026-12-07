@@ -233,7 +233,7 @@ unsafe fn panel(d: &FileDialog, save: bool) -> Id {
     unsafe {
         let p: Id = if save { send!(class(c"NSSavePanel"), c"savePanel") } else { send!(class(c"NSOpenPanel"), c"openPanel") };
         // A save panel shows its title; an open panel shows only its
-        // message (macOS 15), so it gets the title as that too.
+        // message (macOS 26), so it gets the title as that too.
         call!(p, c"setTitle:", ns_string(&d.title));
         if !save {
             call!(p, c"setMessage:", ns_string(&d.title));

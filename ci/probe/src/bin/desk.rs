@@ -127,7 +127,7 @@ mod desk {
             pause(1500);
             shot("5-open-panel-picked");
             // Return does not reach the panel's Open button after Go to
-            // Folder (seen on macOS 15), so press it as VoiceOver would.
+            // Folder (seen on macOS 26), so press it as VoiceOver would.
             println!("driver: press Open: {}", ax::press_button("Open"));
         };
         println!("open: {}", with_keys("5-open-panel", open, pick, ret));

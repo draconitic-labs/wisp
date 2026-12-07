@@ -1,5 +1,6 @@
 //! Text in several scripts and directions, drawn offscreen to a PNG: shaping,
-//! bidirectional reordering, font fallback, wrapping and selection.
+//! bidirectional reordering, font fallback, colour emoji, wrapping and
+//! selection.
 //! `cargo run --example scripts -- out.png`
 
 use wisp::render::{DisplayList, Painter, Pixmap, Renderer};
@@ -16,6 +17,7 @@ const SAMPLES: &[&str] = &[
     "ไทย: สวัสดีครับ น้ำ",
     "ಕನ್ನಡ: ನಮಸ್ಕಾರ",
     "中文 日本語 한국어",
+    "Emoji: 😀 👍🏽 👨‍👩‍👧 🇯🇵 #️⃣ ❤️ ☺︎ 🦀🌈🎉",
 ];
 
 fn main() {

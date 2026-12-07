@@ -14,7 +14,7 @@ that choice led to a decision in wisp:
 
 | Cost | Where it comes from | What wisp does instead |
 |---|---|---|
-| Large downloads and memory use | Electron ships a browser engine and a JavaScript runtime with every app and runs several processes. Tauri's binaries are small, but the WebView is still a browser engine in memory. | No engine. One process draws its own pixels. The counter example is a 734 KiB binary and uses about 10 MiB of memory, mostly window buffers. |
+| Large downloads and memory use | Electron ships a browser engine and a JavaScript runtime with every app and runs several processes. Tauri's binaries are small, but the WebView is still a browser engine in memory. | No engine. One process draws its own pixels. The counter example is a 1.3 MiB binary and uses about 11 MiB of memory, mostly window buffers. |
 | Two languages and a bridge | UI code runs in JavaScript. Native work runs in Node (Electron) or Rust (Tauri), and every call between the two sides is serialized IPC. | One language and one address space. The UI is a Rust function of app state, and events are values of the app's own `enum`. Nothing is serialized. |
 | Rendering differs between machines | Tauri renders with whichever WebView version each user has, so CSS support and bugs vary by OS and update level. | wisp brings its own rasterizer, font parser and layout. Given the same fonts, the pixels are the same everywhere, which is also why the tests can compare pixels. |
 | Big dependency trees | An Electron app pulls in an npm tree. A Tauri app compiles hundreds of crates. | `[dependencies]` is empty. Every line that runs is in this repository. |
@@ -22,19 +22,26 @@ that choice led to a decision in wisp:
 | Attack surface | HTML and JS interpreters, plus an IPC permission system to keep untrusted content away from native APIs. | There is no interpreter and no remote content, so there is nothing to sandbox. |
 
 What a web UI gives you that wisp gives up: HTML/CSS skills and the npm
-ecosystem, complex text shaping for every script, accessibility trees that
-come for free, and existing web code you can reuse. Those are real costs.
-"Status and limitations" in the README lists the gaps.
+ecosystem, text shaping for every script in the world (wisp covers the
+widely used ones itself), accessibility that comes with the markup (in
+wisp every widget has to describe itself), and existing web code you can
+reuse. Those are real costs. "Status and limitations" in the README lists
+the gaps.
 
 ## Principles
 
-1. **No dependencies, including system libraries beyond libc.** wisp does
-   not use libwayland, Xlib or xcb, libxkbcommon, FreeType, HarfBuzz,
-   libpng, zlib or libdbus. Each protocol and format is implemented
-   directly, and only the parts an app framework needs. The binary links
-   libc, libm and libgcc_s. This keeps builds fast, keeps binaries small
-   and portable across distributions, and leaves nothing to version-match
-   at runtime.
+1. **No dependencies, and no libraries but the operating system's.**
+   wisp does not use libwayland, Xlib or xcb, libxkbcommon, FreeType,
+   HarfBuzz, fontconfig, ICU, libpng, zlib, libdbus, libatspi or IBus's
+   library. Each protocol and format is implemented directly, and only the
+   parts an app framework needs. On Linux the binary links libc, libm and
+   libgcc_s. Windows and macOS offer their window systems only through
+   their own libraries, so there wisp calls those and nothing else:
+   `kernel32`, `user32`, `gdi32`, `imm32`, `ole32`, `oleaut32`, `shell32`
+   and `uiautomationcore` on Windows; the Objective-C runtime, AppKit,
+   Foundation, Core Foundation, Core Graphics, Quartz Core and Core
+   Services on macOS. This keeps builds fast, keeps binaries small and
+   portable, and leaves nothing to version-match at runtime.
 2. **Do no work that cannot be seen.** Rebuild only after a message, lay out
    only after a rebuild or resize, rasterize only changed pixels, send only
    damaged rectangles to the compositor, and sleep otherwise.
@@ -54,7 +61,7 @@ come for free, and existing web code you can reuse. Those are real costs.
    │
  Rasterizer (render/)      draw only inside damage, into the window's buffer
    │
- Backend (platform/)       Wayland │ X11 │ Headless: present buffer + damage
+ Backend (platform/)       Wayland │ X11 │ Win32 │ AppKit │ Headless: present buffer + damage
 ```
 
 ### App model
@@ -113,19 +120,47 @@ under the box that casts them, since it is never visible.
 
 ### Text
 
-`text/ttf.rs` parses TrueType and TrueType Collections: `cmap` formats 4
-and 12, simple and composite `glyf` outlines, `hmtx` and `kern`. Glyph
-outlines go through the same path rasterizer as everything else and are
-cached as coverage masks per size and per quarter-pixel horizontal offset.
-Fonts are found by scanning the standard font directories for a preference
-list of families (no fontconfig). Fallback fonts cover characters the main
-font lacks.
+Font files: `text/ttf.rs` parses TrueType and TrueType Collections
+(`cmap` formats 4 and 12, simple and composite `glyf` outlines, `hmtx`,
+`kern`), `cff.rs` CFF and CFF2 outlines (Type 2 charstrings, CID-keyed
+fonts), `var.rs` the variation tables a CFF2 font needs at the default or
+`wght` instance, `colr.rs` colour glyphs (COLR v0 and v1 with CPAL), and
+`bitmap.rs` PNG glyphs from CBDT and sbix. Outlines go through the same
+path rasterizer as everything else and are cached as coverage masks per
+size and per quarter-pixel horizontal offset.
+
+Text runs through the pipeline a browser uses, written for wisp:
+
+1. **Unicode properties** come from tables `tools/gen_unicode.py` generates
+   from the Unicode 18 data files (`text/unicode_data.rs`).
+2. **Bidi** (`bidi.rs`) resolves embedding levels with UAX #9. It passes
+   every case of the Unicode Consortium's BidiTest and BidiCharacterTest.
+3. **Segmentation** (`segment.rs`) finds grapheme clusters (UAX #29) and
+   line-break opportunities (UAX #14), and passes their test files too.
+4. **Itemizing and shaping** (`layout.rs`, `shape.rs`, `indic.rs`, `ot.rs`)
+   split a paragraph into runs of one level, script and font, then shape
+   each with the font's OpenType tables: GDEF, GSUB lookups 1–8 and GPOS
+   1–9, through shapers for Arabic and Syriac (joining), Hebrew, Thai and
+   Lao, and the nine Indic scripts (reordering, conjuncts, matras), or the
+   default shaper. They follow HarfBuzz's behaviour: a test compares 239
+   words in 13 scripts with `hb-shape` glyph for glyph when it is
+   installed.
+5. **Lines** are broken at the opportunities that fit, and each line's runs
+   are put in visual order. Carets, hit testing, selection rectangles and
+   arrow keys work on the result, so they follow mixed-direction text.
+
+Fonts are found by scanning the standard font directories on each
+platform for a preference list of families (no fontconfig). Fallback fonts
+are chosen by script: a font file named for the script, then known
+per-platform names, then a general chain. Emoji clusters go to the colour
+emoji font.
 
 ### Platform backends
 
 `platform::Backend` is the porting surface: create and destroy windows,
 present a buffer with damage, wait for events, request a frame callback,
-the clipboard and cursors. There are three implementations:
+the clipboard and cursors, the input method's state, drags, and the
+accessibility tree. There are five implementations:
 
 - **Wayland** (`linux/wayland.rs`) speaks the wire protocol over the Unix
   socket and passes file descriptors with `SCM_RIGHTS`. Buffers are `memfd`
@@ -134,34 +169,79 @@ the clipboard and cursors. There are three implementations:
   `fractional-scale` and `viewporter`, `cursor-shape` (falling back to
   loading the Xcursor theme), and `wl_data_device` for the clipboard. The
   keyboard keymap the compositor sends is parsed by `linux/keys.rs`, a small
-  XKB reader. Key repeat runs on the client side.
+  XKB reader. Key repeat runs on the client side. Input methods come
+  through `zwp_text_input_v3`, and drags through `wl_data_device`.
 - **X11** (`linux/x11.rs`) speaks the core protocol: authentication from
   `~/.Xauthority`, window-manager hints and protocols (EWMH and ICCCM),
-  selections for the clipboard, keyboard mapping from the server, and
-  `PutImage` in strips sized to the server's request limit.
+  selections for the clipboard, XDND for drags, keyboard mapping from the
+  server, and `PutImage` in strips sized to the server's request limit.
+  Input methods are IBus's, reached over its own D-Bus (`linux/ibus.rs`).
+- **Windows** (`windows/`) is Win32 with the calls declared by hand in
+  `windows/sys.rs`: per-monitor DPI, a 32-bit DIB section per window, IMM
+  for input methods, OLE drag and drop (`dnd.rs`, with the small COM
+  layer in `com.rs`), and the `CF_UNICODETEXT` clipboard.
+- **macOS** (`macos/`) is AppKit through the Objective-C runtime: messages
+  go through `objc_msgSend` (`macos/objc.rs`), and wisp registers its own
+  view class at run time. The view's layer shows the rendered pixels as a
+  Core Graphics image. Input methods and dead keys arrive through
+  `NSTextInputClient`, drags through the view's dragging methods
+  (`dnd.rs`), and the clipboard is the general pasteboard.
 - **Headless** (`platform/headless.rs`) keeps windows in memory. The
   `Headless` driver uses it for tests and offscreen rendering.
 
 When `WAYLAND_DISPLAY` is set, wisp uses Wayland and falls back to X11 if
 that fails.
 
+### Accessibility
+
+Each widget describes itself (`Widget::access`): a role, a name, a value
+or range, states, and for text its content, caret and selection. After a
+paint the app builds the window's tree from these (`ui/access.rs`) and
+hands it to the backend, but only when assistive technology is listening.
+Each platform's bridge serves the latest tree in its own terms and turns
+the differences between trees into the platform's events. What a client
+asks for (press, set a value, focus, move the selection) comes back to the
+app as an event on the main thread.
+
+- **Linux**: AT-SPI2 on the accessibility bus (`linux/atspi.rs`, on a
+  thread of its own): the Accessible, Application, Component, Action,
+  Value and Text interfaces.
+- **Windows**: UI Automation providers (`windows/uia.rs`) answering
+  `WM_GETOBJECT`, with the Invoke, Toggle, SelectionItem, RangeValue,
+  Value and Text patterns.
+- **macOS**: NSAccessibility (`macos/access.rs`): an element class of
+  wisp's own for each node, served through the view.
+
 ### Desktop services
 
-`linux/dbus.rs` is a D-Bus client: SASL `EXTERNAL` authentication, the
-binary marshalling format (every basic and container type), method calls,
-errors and signals. `desktop.rs` builds on it to provide notifications,
-file dialogs through the XDG desktop portal (which also works inside
-Flatpak) and opening URIs. The calls block, so apps run them with
-`Ctx::spawn`. `wisp::dbus` is public, so apps can reach other services
-directly.
+`desktop.rs` offers notifications, file dialogs and opening URIs. The
+calls block, so apps run them with `Ctx::spawn`.
+
+- **Linux** (`desktop/linux.rs`): `linux/dbus.rs` is a D-Bus client (SASL
+  `EXTERNAL` authentication, the binary marshalling format with every
+  basic and container type, method calls, errors and signals). File
+  dialogs and opening URIs go through the XDG desktop portal, which also
+  works inside Flatpak, and notifications to the notification server.
+  `wisp::dbus` is public, so apps can reach other services directly.
+- **Windows** (`desktop/windows.rs`): the Common Item Dialog on a thread of
+  its own, `ShellExecuteW`, and a balloon from a notification-area icon.
+- **macOS** (`desktop/macos.rs`): AppKit's open and save panels, shown on
+  the main thread (modal there, and modeless when asked for from another
+  thread, whose caller waits for the panel's completion handler), Launch
+  Services, and AppleScript's `display notification`, since notifications
+  of an app's own need it bundled and signed.
 
 ## Unsafe code
 
-Calls that std does not wrap (`sendmsg`/`recvmsg` with file descriptors,
-`mmap`, `memfd_create`, `poll`, `pipe2`) are declared and used in
-`linux/sys.rs` behind safe wrappers. Each `unsafe` block states its
-invariant in a `SAFETY:` comment, and the crate denies
-`unsafe_op_in_unsafe_fn`. Wire-protocol parsers treat every length and
+On Linux, calls that std does not wrap (`sendmsg`/`recvmsg` with file
+descriptors, `mmap`, `memfd_create`, `poll`, `pipe2`) are declared and used
+in `linux/sys.rs` behind safe wrappers. On Windows and macOS every call into
+the system is foreign, so `unsafe` is spread through those backends: the
+Win32 declarations sit in `windows/sys.rs` behind safe wrappers where they
+can be, COM interfaces are vtables of functions wisp implements, and every
+Objective-C message is an `objc_msgSend` with the signature the SDK's
+headers give. Each `unsafe` block states its invariant in a `SAFETY:`
+comment, and the crate denies `unsafe_op_in_unsafe_fn`. Wire-protocol parsers treat every length and
 offset from the other side as untrusted. They return errors on truncated or
 inconsistent input instead of panicking, and the D-Bus reader caps nesting
 depth and array sizes.
@@ -174,10 +254,11 @@ depth and array sizes.
   `ui/widgets/controls.rs` for small examples.
 - **One-off drawing** uses `canvas(|cx, size| ...)` with the full painter:
   paths, gradients, images, text, shadows and clips.
-- **Other desktop services** go through `wisp::dbus::Connection`.
-- **New platforms** implement `Backend`. Windows (Win32 with a DIB section)
-  and macOS (an `NSView` backed by a `CGImage`) both fit this shape, since
-  both can present a CPU buffer with damage.
+- **Other desktop services** on Linux go through `wisp::dbus::Connection`.
+- **New platforms** implement `Backend`. Any system that can show a CPU
+  buffer in a window fits this shape; the Windows and macOS backends show
+  how a port looks when the window system is reachable only through its
+  libraries.
 
 ## Non-goals
 

@@ -41,6 +41,7 @@ check "file dropped" "wisp-probe-drop.txt\"])"
 check "drop taken" "drag ended: taken=true"
 check "refused drag left" "event DragLeave("
 check "refused drop not taken" "drag ended: taken=false"
+check "dropped after leaving the window" "Text(\"round trip\")"
 if grep -qF "Text(\"refused text\")" probe.log; then echo "FAIL refused text was dropped"; fail=1; else echo "ok   refused text not dropped"; fi
 check "waker" "woke with no event"
 check "maximized" "maximized: true"

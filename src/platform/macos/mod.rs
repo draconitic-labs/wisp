@@ -112,6 +112,8 @@ struct Shared {
     events: Vec<PlatformEvent>,
     /// The last mouse-down (retained), which a window move starts from.
     last_down: usize,
+    /// The drag the app started, while it goes.
+    drag: Option<dnd::OwnDrag>,
 }
 
 struct Win {
@@ -345,6 +347,9 @@ extern "C" fn yes(_this: Id, _sel: Sel) -> Bool {
 extern "C" fn mouse(this: Id, _sel: Sel, e: Id) {
     // SAFETY: AppKit passes a live mouse event.
     let (ty, button): (usize, isize) = unsafe { (send!(e, c"type"), send!(e, c"buttonNumber")) };
+    if dnd::own_mouse(this, ty, e) {
+        return;
+    }
     let other = match button {
         2 => Some(MouseButton::Middle),
         3 => Some(MouseButton::Back),
@@ -434,6 +439,9 @@ extern "C" fn key_down(this: Id, _sel: Sel, e: Id) {
         let unmodified: Id = send!(e, c"charactersIgnoringModifiers");
         (code, repeat != NO, rust_string(chars), rust_string(unmodified))
     };
+    if code == 0x35 && dnd::own_escape(this) {
+        return;
+    }
     let mut mods = mods_of(event_flags(e));
     let Some((ime, composing)) = with_win(this, |w, _| (w.ime.as_ref().is_some_and(|s| !s.password), !w.marked.is_empty())) else { return };
     let text = if ime {
@@ -1217,12 +1225,12 @@ impl Backend for Mac {
 
     fn drag_status(&mut self, w: Handle, accept: bool) {
         with_win(w as usize as Id, |x, _| x.drop.answer(accept));
+        dnd::answered(w as usize as Id, accept);
     }
 
     fn start_drag(&mut self, w: Handle, data: DragData) {
         let view = w as usize as Id;
-        let Some(at) = with_win(view, |x, _| x.pointer) else { return };
-        if !dnd::start(view, at, data) {
+        if !dnd::begin(view, data) {
             push(view, PlatformEvent::DragEnded(w, false));
         }
     }

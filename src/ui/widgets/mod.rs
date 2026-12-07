@@ -47,6 +47,9 @@ pub trait ElementExt<M>: Sized {
     fn key(self, k: impl std::hash::Hash) -> Element<M> {
         self.el().key(k)
     }
+    fn access_label(self, name: impl Into<String>) -> Element<M> {
+        self.el().access_label(name)
+    }
 }
 
 impl<M, W: Widget<M> + 'static> ElementExt<M> for W {

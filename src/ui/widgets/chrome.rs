@@ -6,7 +6,8 @@ use super::icon::{IconKind, draw_icon};
 use crate::color::Color;
 use crate::event::{Cursor, Event, MouseButton, PointerKind};
 use crate::geom::{Point, Radii, Rect, Size};
-use crate::ui::{Constraints, Element, EventCx, LayoutCx, PaintCx, ResizeEdge, Widget, WindowRequest};
+use crate::ui::access::{Access, AccessAction, Role};
+use crate::ui::{AccessCx, Constraints, Element, EventCx, LayoutCx, PaintCx, ResizeEdge, Widget, WindowRequest};
 
 /// Dragging this area moves the window; double-click toggles maximize.
 /// The native equivalent of Electron's `-webkit-app-region: drag`.
@@ -65,7 +66,19 @@ impl<M> Widget<M> for ChromeButton {
         let fg = if hot && close { t.on_danger } else { t.text_muted };
         draw_icon(cx, self.kind, Point::new((size.w - 14.0) * 0.5, (size.h - 14.0) * 0.5), 14.0, 1.5, fg);
     }
+    fn access(&self, _cx: &AccessCx) -> Access {
+        let name = match self.req {
+            WindowRequest::Minimize => "Minimize",
+            WindowRequest::Close => "Close",
+            _ => self.kind.name(),
+        };
+        Access::new(Role::Button).name(name)
+    }
     fn event(&mut self, cx: &mut EventCx<M>, ev: &Event, size: Size) -> bool {
+        if *ev == Event::Access(AccessAction::Click) {
+            cx.window(self.req);
+            return true;
+        }
         let Event::Pointer(p) = ev else { return false };
         match p.kind {
             PointerKind::Down(MouseButton::Left) => {

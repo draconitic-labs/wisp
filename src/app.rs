@@ -11,6 +11,7 @@ use crate::platform::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
 use crate::render::Renderer;
 use crate::text::Fonts;
 use crate::ui::widgets::chrome::{Frame, edge_cursor, frame_edge, title_bar};
+use crate::ui::access::{AccessAction, AccessTree};
 use crate::ui::{Clipboard, Damage, Element, Env, Theme, UiTree, WidgetId, WindowRequest};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -140,6 +141,8 @@ struct Win<M> {
     anim: bool,
     full_redraw: bool,
     cursor: Cursor,
+    /// Painted since assistive technology last saw the window.
+    access_stale: bool,
 }
 
 struct BackendClipboard<'a>(&'a mut dyn Backend);
@@ -166,6 +169,8 @@ pub(crate) struct Core<A: App> {
     quit: bool,
     app_timers: Vec<(Instant, A::Message)>,
     widget_timers: HashMap<TimerKey, Instant>,
+    /// Assistive technology was connected at the last update.
+    access_on: bool,
 }
 
 impl<A: App> Core<A> {
@@ -183,6 +188,7 @@ impl<A: App> Core<A> {
             quit: false,
             app_timers: Vec::new(),
             widget_timers: HashMap::new(),
+            access_on: false,
         }
     }
 
@@ -214,6 +220,7 @@ impl<A: App> Core<A> {
             anim: false,
             full_redraw: true,
             cursor: Cursor::Default,
+            access_stale: true,
         });
         Ok(())
     }
@@ -319,6 +326,7 @@ impl<A: App> Core<A> {
             }
             let t1 = Instant::now();
             let damage = w.tree.paint(&self.theme);
+            w.access_stale = true;
             let t2 = Instant::now();
             let anim = std::mem::take(&mut w.tree.requests.anim_frame);
             for (d, id, token) in std::mem::take(&mut w.tree.requests.timers) {
@@ -356,6 +364,20 @@ impl<A: App> Core<A> {
             w.anim = anim;
             if anim {
                 backend.request_frame(w.handle);
+            }
+        }
+        // Assistive technology sees what was just painted; a bridge that
+        // has just connected sees every window. A tree not yet laid out has
+        // no widget ids; it is sent once it is painted.
+        let on = backend.access_active();
+        let fresh = on && !self.access_on;
+        self.access_on = on;
+        if on {
+            for w in &mut self.wins {
+                if (w.access_stale || fresh) && !w.tree.needs_layout {
+                    backend.update_access(w.handle, w.tree.access_tree(&w.title));
+                    w.access_stale = false;
+                }
             }
         }
     }
@@ -428,6 +450,17 @@ impl<A: App> Core<A> {
                 }
             }
             PlatformEvent::Pointer(h, pe) => self.pointer(h, pe, backend),
+            PlatformEvent::Access(h, id, action) => {
+                let Some(i) = self.win_by_handle(h) else { return };
+                let msgs = {
+                    let w = &mut self.wins[i];
+                    let mut clip = BackendClipboard(backend);
+                    let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                    w.tree.access_action(id, action, &mut env)
+                };
+                self.route_messages(i, backend);
+                self.update_app(msgs);
+            }
             PlatformEvent::Key(h, ke) => {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let (msgs, handled) = {
@@ -655,6 +688,16 @@ impl<A: App> Headless<A> {
 
     pub fn clipboard(&self) -> Option<&str> {
         self.backend.clipboard.as_deref()
+    }
+
+    /// What assistive technology sees of a window now.
+    pub fn access_tree(&self, w: WindowId) -> Option<AccessTree> {
+        self.core.wins.iter().find(|x| x.id == w).map(|x| x.tree.access_tree(&x.title))
+    }
+
+    /// Act as assistive technology would: press, focus, set a value.
+    pub fn access_action(&mut self, w: WindowId, id: WidgetId, action: AccessAction) {
+        self.inject(w, |h| PlatformEvent::Access(h, id, action));
     }
 
     /// Write a window's last frame as PNG.

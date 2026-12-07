@@ -8,7 +8,8 @@ use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::text::segment::{next_grapheme, prev_grapheme};
 use crate::text::unicode::{self, Category};
 use crate::text::{FamilyId, TextLayout, TextStyle};
-use crate::ui::{Constraints, EventCx, LayoutCx, PaintCx, Widget};
+use crate::ui::access::{Access, AccessAction, Role, TextState};
+use crate::ui::{AccessCx, Constraints, EventCx, LayoutCx, PaintCx, Widget};
 use std::time::{Duration, Instant};
 
 const BLINK: Duration = Duration::from_millis(530);
@@ -414,8 +415,37 @@ impl<M> Widget<M> for TextInput<M> {
                 true
             }
             Event::Key(k) => self.key(cx, k),
+            Event::Access(AccessAction::SetSelection { anchor, caret }) => {
+                let byte = |n: usize| self.value.char_indices().nth(n).map_or(self.value.len(), |(i, _)| i);
+                let now = cx.now;
+                let st = cx.state::<EditState>();
+                st.anchor = byte(*anchor);
+                st.cursor = byte(*caret);
+                st.goal_x = None;
+                st.epoch = now;
+                cx.request_paint();
+                true
+            }
             _ => false,
         }
+    }
+
+    fn access(&self, cx: &AccessCx) -> Access {
+        let st = cx.state::<EditState>();
+        let chars = |b: usize| self.value[..b.min(self.value.len())].chars().count();
+        let display = self.display();
+        let line_starts = if self.multiline { self.laid.lines.iter().skip(1).map(|l| display[..l.text.start.min(display.len())].chars().count()).collect() } else { Vec::new() };
+        let text = TextState {
+            caret: st.map_or(0, |s| chars(s.cursor)),
+            anchor: st.map_or(0, |s| chars(s.anchor)),
+            text: display,
+            line_starts,
+            editable: self.on_input.is_some(),
+            multiline: self.multiline,
+            password: self.password,
+            placeholder: self.placeholder.clone(),
+        };
+        Access { text: Some(text), ..Access::new(Role::TextInput) }
     }
 
     fn focusable(&self) -> bool {

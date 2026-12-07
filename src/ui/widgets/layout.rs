@@ -457,6 +457,9 @@ impl Divider {
 }
 
 impl<M> Widget<M> for Divider {
+    fn access(&self, _cx: &crate::ui::AccessCx) -> crate::ui::access::Access {
+        crate::ui::access::Access::new(crate::ui::access::Role::Separator)
+    }
     fn layout(&mut self, _cx: &mut LayoutCx, bc: Constraints) -> Size {
         match self.axis {
             Axis::Horizontal => bc.constrain(Size::new(if bc.max.w.is_finite() { bc.max.w } else { 0.0 }, 1.0)),

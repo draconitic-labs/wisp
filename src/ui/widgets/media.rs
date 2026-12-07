@@ -43,6 +43,9 @@ impl ImageView {
 }
 
 impl<M> Widget<M> for ImageView {
+    fn access(&self, _cx: &crate::ui::AccessCx) -> crate::ui::access::Access {
+        crate::ui::access::Access::new(crate::ui::access::Role::Image)
+    }
     fn layout(&mut self, _cx: &mut LayoutCx, bc: Constraints) -> Size {
         let (iw, ih) = (self.image.width() as f32, self.image.height() as f32);
         // Natural size, shrunk proportionally to fit the maximum.

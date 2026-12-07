@@ -186,7 +186,7 @@ public static class WispUia
             lock (events) events.Add("focus " + what);
         };
         Automation.AddAutomationFocusChangedEventHandler(focused);
-        Func<string, bool> heard = text => Soon(() => { lock (events) return events.Exists(x => x.Contains(text)); });
+        Func<string, bool> heard = want => Soon(() => { lock (events) return events.Exists(x => x.Contains(want)); });
 
         // Actions.
         ((InvokePattern)Pattern(add, InvokePattern.Pattern)).Invoke();

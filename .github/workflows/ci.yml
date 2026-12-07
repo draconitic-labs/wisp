@@ -25,4 +25,6 @@ jobs:
           name: macos-probe
           path: |
             probe.log
+            form.log
+            ax.log
             shots/

@@ -1,12 +1,15 @@
 #!/bin/bash
 # Run the probe (ci/probe) against wisp's macOS backend and check, from its
-# log, that real input reached the app as the events it should be.
-# Output: probe.log and screenshots in shots/.
+# log, that real input reached the app as the events it should be. Then run
+# the form app and inspect it from another process through the
+# accessibility API, as a screen reader would (ci/probe/src/bin/ax.rs).
+# Output: probe.log, form.log, ax.log and screenshots in shots/.
 set -u
 mkdir -p shots
 export WISP_PROBE_SHOTS="$PWD/shots"
 cargo build --manifest-path ci/probe/Cargo.toml || exit 1
-"${CARGO_TARGET_DIR:-ci/probe/target}/debug/probe" > probe.log 2>&1 &
+bin="${CARGO_TARGET_DIR:-ci/probe/target}/debug"
+"$bin/probe" > probe.log 2>&1 &
 pid=$!
 # macOS has no timeout(1): give the probe 90 seconds.
 for _ in $(seq 1 90); do
@@ -19,8 +22,9 @@ if kill -0 "$pid" 2>/dev/null; then
 fi
 cat probe.log
 fail=0
+# check NAME TEXT [LOG]: the log (probe.log) has a line with TEXT.
 check() {
-    if grep -qF -- "$2" probe.log; then echo "ok   $1"; else echo "FAIL $1 (no line with: $2)"; fail=1; fi
+    if grep -qF -- "$2" "${3:-probe.log}"; then echo "ok   $1"; else echo "FAIL $1 (no line with: $2)"; fail=1; fi
 }
 check "window configured" "event Configure"
 check "window focused" ", true)"
@@ -46,4 +50,22 @@ if grep -qF "Text(\"refused text\")" probe.log; then echo "FAIL refused text was
 check "waker" "woke with no event"
 check "maximized" "maximized: true"
 check "command-q asks to close" "close requested"
+
+# Accessibility, from another process.
+"$bin/form" > form.log 2>&1 &
+form=$!
+sleep 3
+"$bin/ax" "$form" > ax.log 2>&1
+ax=$?
+kill "$form" 2>/dev/null
+cat ax.log
+grep -E "^(ok|FAIL)" ax.log >/dev/null || { echo "FAIL the accessibility client checked nothing"; fail=1; }
+[ "$ax" = 0 ] || fail=1
+cat form.log
+check "button press reached the app" "msg Inc" form.log
+check "check box press reached the app" "msg Check(true)" form.log
+check "slider value reached the app" "msg Volume(7.0)" form.log
+check "slider step reached the app" "msg Volume(8.0)" form.log
+check "typing into the focused field" "msg Name(\"hello\")" form.log
+check "typing into the password field" "msg Secret of 2 characters" form.log
 exit $fail

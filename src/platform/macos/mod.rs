@@ -2,8 +2,9 @@
 //! window's content is a view of our own class whose layer shows the
 //! software renderer's pixels as a Core Graphics image; keyboard and mouse
 //! input arrive as the view's event methods, input methods through
-//! `NSTextInputClient`, drags as its dragging methods (`dnd.rs`), and the
-//! clipboard is the general pasteboard. There
+//! `NSTextInputClient`, drags as its dragging methods (`dnd.rs`), screen
+//! readers through NSAccessibility (`access.rs`), and the clipboard is the
+//! general pasteboard. There
 //! is no C or Objective-C library of our own in between: messages go
 //! through `objc_msgSend` (see `objc.rs`).
 //!
@@ -11,6 +12,7 @@
 //! headers (AppKit, Foundation, Core Graphics, Quartz Core, HIToolbox's
 //! `Events.h` for key codes).
 
+mod access;
 mod dnd;
 pub(crate) mod objc;
 
@@ -18,6 +20,7 @@ use super::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
 use crate::event::{Cursor, DragData, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::render::raster::Target;
+use crate::ui::access::AccessTree;
 use crate::ui::{ResizeEdge, WindowRequest};
 use objc::*;
 use std::cell::RefCell;
@@ -114,6 +117,7 @@ struct Shared {
     last_down: usize,
     /// The drag the app started, while it goes.
     drag: Option<dnd::OwnDrag>,
+    access: access::State,
 }
 
 struct Win {
@@ -139,6 +143,7 @@ struct Win {
     /// While a key goes through the input method: what it made of it.
     key: Option<KeyText>,
     drop: dnd::DropState,
+    access: access::WinAccess,
 }
 
 #[derive(Default)]
@@ -720,6 +725,7 @@ fn view_class() -> Id {
             c.method(c"windowDidResignKey:", resigned_key as *const c_void, "v@:@");
         }
         dnd::methods(&mut c);
+        access::view_methods(&mut c);
         c.protocol(c"NSTextInputClient");
         c.protocol(c"NSWindowDelegate");
         c.register() as usize
@@ -983,6 +989,7 @@ impl Backend for Mac {
             marked: String::new(),
             key: None,
             drop: dnd::DropState::default(),
+            access: access::WinAccess::default(),
         };
         with(|s| s.wins.insert(view as usize, win));
         // SAFETY: the window and view made above.
@@ -1011,6 +1018,7 @@ impl Backend for Mac {
             call!(view, c"release");
             call!(win.layer, c"release");
         }
+        access::destroyed(win.access);
     }
 
     fn set_title(&mut self, w: Handle, title: &str) {
@@ -1221,6 +1229,14 @@ impl Backend for Mac {
                 call!(ctx, c"invalidateCharacterCoordinates");
             }
         }
+    }
+
+    fn access_active(&self) -> bool {
+        access::active()
+    }
+
+    fn update_access(&mut self, w: Handle, tree: AccessTree) {
+        access::update(w as usize as Id, tree);
     }
 
     fn drag_status(&mut self, w: Handle, accept: bool) {

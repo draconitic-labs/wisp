@@ -1,7 +1,9 @@
 //! Fonts, text layout and glyph rasterization.
 
 pub mod bidi;
+mod bitmap;
 mod cff;
+mod colr;
 mod indic;
 mod layout;
 pub(crate) mod ot;
@@ -102,6 +104,8 @@ pub struct Fonts {
     loaded: HashMap<PathBuf, FaceId>,
     /// Faces found for a script, tried before the general fallbacks.
     script_faces: HashMap<Script, Vec<FaceId>>,
+    /// Colour emoji faces, found on first use.
+    emoji: Option<Vec<FaceId>>,
     /// Recent layouts of short texts; widgets lay out the same text on
     /// every layout pass.
     layouts: HashMap<layout::Key, TextLayout>,
@@ -129,12 +133,17 @@ const MONO: &[[&str; 4]] = &[
     ["FreeMono.ttf", "", "", "FreeMonoBold.ttf"],
 ];
 
+/// Colour emoji fonts: Fedora, Debian and Ubuntu, Windows, macOS, then
+/// others.
+const EMOJI_FONTS: &[&str] = &["Noto-COLRv1.ttf", "NotoColorEmoji.ttf", "seguiemj.ttf", "Apple Color Emoji.ttc", "TwemojiMozilla.ttf", "Twemoji.ttf"];
+
 const FALLBACK: &[&str] = &[
     "NotoSans-Regular.ttf",
     "DejaVuSans.ttf",
     "NotoSansSymbols2-Regular.ttf",
     "NotoSansSymbols-Regular.ttf",
     "NotoSansMath-Regular.ttf",
+    "NotoEmoji-Regular.ttf",
     "Symbola.ttf",
     "FreeSans.ttf",
     "seguisym.ttf",
@@ -257,6 +266,7 @@ impl Fonts {
             index: HashMap::new(),
             loaded: HashMap::new(),
             script_faces: HashMap::new(),
+            emoji: None,
             layouts: HashMap::new(),
         }
     }
@@ -380,6 +390,17 @@ impl Fonts {
         v
     }
 
+    /// The colour emoji faces installed, loaded on first use.
+    fn emoji_faces(&mut self) -> Vec<FaceId> {
+        if let Some(v) = &self.emoji {
+            return v.clone();
+        }
+        let paths: Vec<PathBuf> = EMOJI_FONTS.iter().filter_map(|f| self.index.get(&f.to_ascii_lowercase()).cloned()).collect();
+        let faces: Vec<FaceId> = paths.iter().filter_map(|p| self.load_file(p).ok()).collect();
+        self.emoji = Some(faces.clone());
+        faces
+    }
+
     /// Faces for a script, found by file name once and then remembered.
     fn faces_for_script(&mut self, script: Script) -> Vec<FaceId> {
         if let Some(v) = self.script_faces.get(&script) {
@@ -421,18 +442,22 @@ impl Fonts {
 
 /// A rasterized glyph mask with its offset from the pen position.
 pub struct GlyphImage {
+    /// Coverage, for outline glyphs (drawn in the text colour).
     pub mask: Vec<u8>,
+    /// Premultiplied ARGB pixels, for colour glyphs (empty otherwise).
+    pub color: Vec<u32>,
     pub w: i32,
     pub h: i32,
     pub left: i32,
     pub top: i32,
 }
 
-/// Rasterized glyphs keyed by face, glyph, pixel size, subpixel offset and
-/// synthetic bold. Bounded: cleared when it grows past a limit.
+/// Rasterized glyphs keyed by face, glyph, pixel size, subpixel offset,
+/// synthetic bold and (for fonts with colour glyphs) the text colour.
+/// Bounded: cleared when it grows past a limit.
 #[derive(Default)]
 pub struct GlyphCache {
-    map: HashMap<(FaceId, u16, u32, u8, bool), GlyphImage>,
+    map: HashMap<(FaceId, u16, u32, u8, bool, u32), GlyphImage>,
     acc: Vec<f32>,
     polys: Vec<Vec<Point>>,
     bytes: usize,
@@ -443,22 +468,31 @@ const GLYPH_CACHE_BYTES: usize = 4 << 20;
 pub const SUBPIXEL_STEPS: f32 = 4.0;
 
 impl GlyphCache {
-    pub fn get(&mut self, fonts: &Fonts, face: FaceId, id: u16, px: f32, sub: u8, bold: bool) -> &GlyphImage {
-        let key = (face, id, (px * 16.0).round() as u32, sub, bold);
+    /// The glyph's image. Colour glyphs are drawn opaque: `color` only
+    /// fills the parts of them that use the text colour.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get(&mut self, fonts: &Fonts, face: FaceId, id: u16, px: f32, sub: u8, bold: bool, color: crate::Color) -> &GlyphImage {
+        let font = fonts.face(face);
+        let fg = crate::Color { a: 255, ..color };
+        let key = (face, id, (px * 16.0).round() as u32, sub, bold, if font.has_color() { fg.premul() } else { 0 });
         if !self.map.contains_key(&key) {
             if self.bytes > GLYPH_CACHE_BYTES {
                 self.map.clear();
                 self.bytes = 0;
             }
-            let img = self.rasterize(fonts.face(face), id, px, sub as f32 / SUBPIXEL_STEPS, bold);
-            self.bytes += img.mask.len() + 64;
+            let dx = sub as f32 / SUBPIXEL_STEPS;
+            let img = match font.color_image(id, px, dx, fg) {
+                Some(img) => img,
+                None => self.rasterize(font, id, px, dx, bold),
+            };
+            self.bytes += img.mask.len() + img.color.len() * 4 + 64;
             self.map.insert(key, img);
         }
         &self.map[&key]
     }
 
     fn rasterize(&mut self, font: &Font, id: u16, px: f32, dx: f32, bold: bool) -> GlyphImage {
-        let empty = GlyphImage { mask: Vec::new(), w: 0, h: 0, left: 0, top: 0 };
+        let empty = GlyphImage { mask: Vec::new(), color: Vec::new(), w: 0, h: 0, left: 0, top: 0 };
         let Some(path) = font.outline(id) else { return empty };
         let k = px / font.units_per_em;
         self.polys.clear();
@@ -492,7 +526,7 @@ impl GlyphCache {
             p.y -= top as f32;
         }
         let mask = rasterize_mask(&self.polys, w as usize, h as usize, &mut self.acc);
-        GlyphImage { mask, w, h, left, top }
+        GlyphImage { mask, color: Vec::new(), w, h, left, top }
     }
 }
 
@@ -541,7 +575,7 @@ mod tests {
         let l = f.layout("A", &s, None);
         let g = l.glyphs[0];
         let mut cache = GlyphCache::default();
-        let img = cache.get(&f, g.face, g.id, 32.0, 0, false);
+        let img = cache.get(&f, g.face, g.id, 32.0, 0, false, crate::Color::BLACK);
         assert!(img.w > 10 && img.h > 10);
         assert!(img.mask.contains(&255));
     }

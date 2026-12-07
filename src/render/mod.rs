@@ -488,9 +488,14 @@ impl Renderer {
                 for g in glyphs {
                     let xi = g.x.floor();
                     let sub = ((g.x - xi) * SUBPIXEL_STEPS) as u8 % SUBPIXEL_STEPS as u8;
-                    let img = self.glyphs.get(fonts, g.face, g.id, *px, sub, *bold);
-                    if img.w > 0 {
-                        t.draw_mask(&img.mask, img.w, img.h, xi as i32 + img.left, g.y + img.top, *color);
+                    let img = self.glyphs.get(fonts, g.face, g.id, *px, sub, *bold, *color);
+                    let (x, y) = (xi as i32 + img.left, g.y + img.top);
+                    if !img.color.is_empty() {
+                        // Colour glyphs fade with the text colour's alpha.
+                        let r = Rect::new(x as f32, y as f32, img.w as f32, img.h as f32);
+                        t.draw_image(&img.color, img.w, img.h, r, Radii::ZERO, color.a as f32 / 255.0, s);
+                    } else if img.w > 0 {
+                        t.draw_mask(&img.mask, img.w, img.h, x, y, *color);
                     }
                 }
             }

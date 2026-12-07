@@ -176,6 +176,26 @@ fn is_variation_selector(c: char) -> bool {
     matches!(c as u32, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
 }
 
+/// How a grapheme asks to be shown (UTS #51): `Some(true)` as a colour
+/// emoji (emoji variation selector, keycap, flag, modifier or ZWJ
+/// sequence, or a character with Emoji_Presentation), `Some(false)` as
+/// text (text variation selector), `None` when nothing says.
+fn emoji_presentation(cluster: &[char]) -> Option<bool> {
+    if cluster.contains(&'\u{fe0e}') {
+        return Some(false);
+    }
+    let props = |c: char| unicode::EmojiProps::of(c);
+    let regional = |c: char| matches!(c as u32, 0x1f1e6..=0x1f1ff);
+    let first = cluster[0];
+    let emoji = cluster.contains(&'\u{fe0f}')
+        || cluster.contains(&'\u{20e3}')
+        || props(first).presentation()
+        || (regional(first) && cluster.len() > 1)
+        || (props(first).modifier_base() && cluster[1..].iter().any(|&c| props(c).modifier()))
+        || (cluster.contains(&'\u{200d}') && cluster.iter().filter(|&&c| props(c).extended_pictographic()).count() > 1);
+    emoji.then_some(true)
+}
+
 impl Fonts {
     /// Lay out `text`, wrapping at `max_width` (logical px) when given.
     /// Lines end at `\n`.
@@ -266,6 +286,8 @@ impl Fonts {
         let mut faces = vec![primary; p.chars.len()];
         let base = p.byte(0).min(p.end);
         let mut ci = 0;
+        // The face of the last grapheme of a real script, while the Common
+        // graphemes after it stay in that face.
         let mut prev = None;
         for w in segment::grapheme_boundaries(ptext).windows(2) {
             let first = ci;
@@ -275,18 +297,35 @@ impl Fonts {
             let cluster: Vec<char> = p.chars[first..ci].iter().map(|c| c.1).collect();
             let f = self.cluster_face(primary, prev, &cluster, p.scripts[first]);
             faces[first..ci].fill(f);
-            prev = Some(f);
+            if Script::of(cluster[0]).is_real() {
+                prev = Some(f);
+            } else if prev != Some(f) {
+                prev = None;
+            }
         }
         faces
     }
 
     /// A face for one grapheme: the primary face if it has every character,
     /// else a fallback that does (else one with the first character). A
-    /// Common grapheme (space, digit, punctuation) stays in the face before
-    /// it when that face has it, so runs hold together.
+    /// Common grapheme (space, digit, punctuation) after text of a real
+    /// script stays in that text's face when the face has it, so runs hold
+    /// together; emoji go to a colour font.
     fn cluster_face(&mut self, primary: FaceId, prev: Option<FaceId>, cluster: &[char], script: Script) -> FaceId {
         let need: Vec<char> = cluster.iter().copied().filter(|&c| !(unicode::is_default_ignorable(c) || c.is_control() || is_variation_selector(c))).collect();
+        if need.is_empty() {
+            return prev.unwrap_or(primary);
+        }
         let covers = |fonts: &Fonts, f: FaceId| need.iter().all(|&c| fonts.face(f).glyph_index(c).is_some());
+        let first = |fonts: &Fonts, f: FaceId| fonts.face(f).glyph_index(need[0]).is_some();
+        let presentation = emoji_presentation(cluster);
+        // Emoji go to a colour font, unless the primary face is one.
+        if presentation == Some(true) && !(self.face(primary).has_color() && covers(self, primary)) {
+            let faces = self.emoji_faces();
+            if let Some(f) = faces.iter().copied().find(|&f| covers(self, f)) {
+                return f;
+            }
+        }
         if let Some(p) = prev {
             if !Script::of(cluster[0]).is_real() && covers(self, p) {
                 return p;
@@ -296,8 +335,12 @@ impl Fonts {
             return primary;
         }
         let candidates = self.fallback_faces(script, need[0]);
-        let first = |fonts: &Fonts, f: FaceId| fonts.face(f).glyph_index(need[0]).is_some();
-        candidates.iter().copied().find(|&f| covers(self, f)).or_else(|| candidates.iter().copied().find(|&f| first(self, f))).unwrap_or(primary)
+        if let Some(f) = candidates.iter().copied().find(|&f| covers(self, f)).or_else(|| candidates.iter().copied().find(|&f| first(self, f))) {
+            return f;
+        }
+        // A pictograph that no text font has is better in colour than missing.
+        let faces = self.emoji_faces();
+        faces.iter().copied().find(|&f| covers(self, f)).or_else(|| faces.iter().copied().find(|&f| first(self, f))).unwrap_or(primary)
     }
 
     /// Shape a run; glyphs come back in visual order.
@@ -696,6 +739,36 @@ mod tests {
         let he = t.find('ש').unwrap();
         let rects = l.selection_rects(2, he + 'ש'.len_utf8());
         assert_eq!(rects.len(), 2, "{rects:?}");
+    }
+
+    #[test]
+    fn emoji_use_a_colour_font_unless_text_is_asked_for() {
+        // Inter is primary; the system's font files supply the emoji fonts,
+        // and a monochrome font, where one is installed, a text ☺.
+        let Some(mut f) = fonts() else { return };
+        f.index = super::super::index_font_files();
+        let mono = ["NotoEmoji-Regular.ttf", "Symbola.ttf", "DejaVuSans.ttf"];
+        f.pending_fallback.extend(mono.iter().filter_map(|m| f.index.get(&m.to_ascii_lowercase()).cloned()));
+        if f.emoji_faces().is_empty() {
+            return;
+        }
+        let face_of = |f: &mut Fonts, text: &str, at: usize| {
+            let l = f.layout(text, &style(), None);
+            l.glyphs.iter().find(|g| g.byte == at).map(|g| g.face).unwrap()
+        };
+        // An emoji, a flag and a keycap (with VS16) go to a colour face; the
+        // space after the emoji goes back to Inter.
+        for (text, at) in [("a😀 b", 1), ("🇯🇵", 0), ("#\u{fe0f}\u{20e3}", 0)] {
+            let face = face_of(&mut f, text, at);
+            assert!(f.face(face).has_color(), "{text:?}");
+        }
+        let space = face_of(&mut f, "a😀 b", 5);
+        assert!(!f.face(space).has_color());
+        // VS15 asks for text: a monochrome face when one has the character.
+        let smile = face_of(&mut f, "\u{263a}\u{fe0e}", 0);
+        if f.faces.iter().any(|x| !x.has_color() && x.glyph_index('\u{263a}').is_some()) {
+            assert!(!f.face(smile).has_color());
+        }
     }
 
     #[test]

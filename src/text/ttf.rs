@@ -1,5 +1,5 @@
-//! OpenType font parser: cmap, metrics, kerning, and `glyf`, `CFF ` and
-//! `CFF2` outlines.
+//! OpenType font parser: cmap, metrics, kerning, `glyf`, `CFF ` and
+//! `CFF2` outlines, and colour glyphs (`COLR`, `CBDT`, `sbix`).
 //!
 //! Font files are untrusted input: every read is bounds-checked and a broken
 //! table degrades to "glyph missing" instead of panicking.
@@ -84,6 +84,8 @@ pub struct Font {
     cff: Option<super::cff::Cff>,
     /// `HVAR` advance deltas at the instance, with the advance width map.
     hvar: Option<(super::var::Store, Option<usize>)>,
+    colr: Option<super::colr::Colr>,
+    bitmaps: Option<super::bitmap::Bitmaps>,
     /// Shaping plans already built, by script and direction.
     pub(crate) plans: std::sync::Mutex<HashMap<(super::unicode::Script, bool), std::sync::Arc<super::shape::ShapePlan>>>,
 }
@@ -150,9 +152,18 @@ impl Font {
             (None, Some(o)) => Some(super::cff::Cff::parse(d, o, false, &coords).ok_or(FontError::Malformed("CFF"))?),
             _ => None,
         };
-        let ((loca, _), (glyf, glyf_len)) = match cff {
-            Some(_) => ((0, 0), (0, 0)),
-            None => (table(b"loca", "loca")?, table(b"glyf", "glyf")?),
+        let colr = at(b"COLR").and_then(|c| super::colr::Colr::parse(d, c, at(b"CPAL")));
+        let bitmaps = match (at(b"CBLC"), at(b"CBDT"), at(b"sbix")) {
+            (Some(cblc), Some(cbdt), _) => Some(super::bitmap::Bitmaps::Cbdt { cblc, cbdt }),
+            (_, _, Some(s)) => Some(super::bitmap::Bitmaps::Sbix(s)),
+            _ => None,
+        };
+        // Bitmap-only fonts may have no outlines at all.
+        let ((loca, _), (glyf, glyf_len)) = match (&cff, find_table(r, base, b"loca"), find_table(r, base, b"glyf")) {
+            (Some(_), _, _) => ((0, 0), (0, 0)),
+            (None, Some(l), Some(g)) => (l, g),
+            _ if bitmaps.is_some() => ((0, 0), (0, 0)),
+            _ => return Err(FontError::MissingTable("glyf")),
         };
         let hvar = match at(b"HVAR") {
             Some(h) if coords.iter().any(|&c| c != 0) => {
@@ -224,6 +235,8 @@ impl Font {
             ot,
             cff,
             hvar,
+            colr,
+            bitmaps,
             plans: Default::default(),
         })
     }
@@ -235,6 +248,21 @@ impl Font {
     /// The font file's bytes (offsets in [`super::ot::Tables`] index them).
     pub(crate) fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Whether the font has colour glyphs (`COLR`, `CBDT` or `sbix`).
+    pub fn has_color(&self) -> bool {
+        self.colr.is_some() || self.bitmaps.is_some()
+    }
+
+    /// Glyph `g` in colour at `px` pixels per em, shifted right `dx`
+    /// pixels, or `None` if it has no colour form. `fg` is the text colour,
+    /// which some colour glyphs use.
+    pub(crate) fn color_image(&self, g: u16, px: f32, dx: f32, fg: crate::Color) -> Option<super::GlyphImage> {
+        if let Some(img) = self.colr.as_ref().and_then(|c| super::colr::render(self, c, g, px, dx, fg)) {
+            return Some(img);
+        }
+        self.bitmaps.and_then(|b| super::bitmap::render(&self.data, b, g, px, self.num_glyphs))
     }
 
     /// Whether the font has legacy `kern` pairs.
@@ -481,13 +509,15 @@ fn simple_glyph(r: Reader, ncont: usize, m: [f32; 6], path: &mut Path) -> Option
         if pts.len() < 2 {
             continue;
         }
-        // Find an on-curve start point, or synthesize one between two offs.
+        // Start at an on-curve point, or else at the point implied between
+        // the first two off-curve points, then go round from the point
+        // after `rot` (so from point 1 in the second case).
         let first_on = pts.iter().position(|p| p.2);
         let (sx, sy, rot) = match first_on {
             Some(i) => (pts[i].0, pts[i].1, i),
             None => {
                 let (a, b) = (pts[0], pts[1]);
-                ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, 1)
+                ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, 0)
             }
         };
         path.move_to(sx, sy);
@@ -555,5 +585,34 @@ mod tests {
         junk.extend_from_slice(b"head");
         junk.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 10]);
         assert!(Font::from_bytes(junk, 0).is_err());
+    }
+
+    /// A contour of off-curve points only starts at the point implied
+    /// between the first two and passes through every implied point.
+    #[test]
+    fn contour_of_off_curve_points() {
+        use crate::geom::Point as P;
+        use crate::render::path::Verb;
+        let mut g: Vec<u8> = Vec::new();
+        for v in [1i16, -100, -100, 100, 100] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        g.extend_from_slice(&[0, 3, 0, 0, 0, 0, 0, 0]);
+        for v in [100i16, -200, 0, 200, 100, 0, -200, 0] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut path = Path::new();
+        simple_glyph(Reader(&g), 1, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut path).unwrap();
+        assert_eq!(
+            path.verbs,
+            vec![
+                Verb::Move(P::new(0.0, 100.0)),
+                Verb::Quad(P::new(-100.0, 100.0), P::new(-100.0, 0.0)),
+                Verb::Quad(P::new(-100.0, -100.0), P::new(0.0, -100.0)),
+                Verb::Quad(P::new(100.0, -100.0), P::new(100.0, 0.0)),
+                Verb::Quad(P::new(100.0, 100.0), P::new(0.0, 100.0)),
+                Verb::Close,
+            ]
+        );
     }
 }

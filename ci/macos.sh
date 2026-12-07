@@ -83,8 +83,6 @@ if kill -0 "$desk" 2>/dev/null; then
     kill "$desk"
 fi
 cat desk.log
-# TEMPORARY: what the notification system made of AppleScript's requests.
-log show --last 5m --style compact --predicate 'process == "usernoted" OR process == "NotificationCenter" OR process == "osascript"' 2>&1 | grep -i -E "script|notif|author|denied|deliver" | tail -80 > notify.log
 check "notification shown" "notify: Ok(1)" desk.log
 check "notification without a body" "notify, summary only: Ok(7)" desk.log
 check "save panel answered" "wisp-desk/saved.txt\"))" desk.log

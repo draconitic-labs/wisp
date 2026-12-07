@@ -428,8 +428,8 @@ fn diff(old: &AccessTree, new: &AccessTree) -> Vec<Ev> {
         if oa.name != na.name {
             prop(UIA_NAME, Val::Str(oa.name.clone()), Val::Str(na.name.clone()));
         }
-        if oa.description != na.description {
-            prop(UIA_HELP_TEXT, Val::Str(oa.description.clone()), Val::Str(na.description.clone()));
+        if help_text(oa) != help_text(na) {
+            prop(UIA_HELP_TEXT, Val::Str(help_text(oa).into()), Val::Str(help_text(na).into()));
         }
         if oa.disabled != na.disabled {
             prop(UIA_IS_ENABLED, Val::Bool(!oa.disabled), Val::Bool(!na.disabled));
@@ -679,6 +679,16 @@ fn control_type(role: Role) -> i32 {
     }
 }
 
+/// The description, or a text field's placeholder: Microsoft's documentation
+/// of the HelpText property names placeholder text as one (and not as the
+/// name).
+fn help_text(a: &Access) -> &str {
+    match &a.text {
+        Some(t) if a.description.is_empty() => &t.placeholder,
+        _ => &a.description,
+    }
+}
+
 /// ToggleState: off, on, or neither.
 fn toggle_state(checked: Option<bool>) -> i32 {
     match checked {
@@ -781,7 +791,7 @@ fn node_property(t: &AccessTree, id: WidgetId, n: &AccessNode, prop: i32) -> Val
     match prop {
         UIA_CONTROL_TYPE => Val::I4(control_type(a.role)),
         UIA_NAME if !a.name.is_empty() => Val::Str(a.name.clone()),
-        UIA_HELP_TEXT if !a.description.is_empty() => Val::Str(a.description.clone()),
+        UIA_HELP_TEXT if !help_text(a).is_empty() => Val::Str(help_text(a).into()),
         UIA_IS_ENABLED => Val::Bool(!a.disabled),
         UIA_IS_KEYBOARD_FOCUSABLE => Val::Bool(n.focusable),
         UIA_HAS_KEYBOARD_FOCUS => Val::Bool(t.active && t.focus == Some(id)),
@@ -1493,7 +1503,8 @@ mod tests {
     fn tree() -> AccessTree {
         let check = Access { checked: Some(false), ..Access::new(Role::CheckBox).name("Wrap") };
         let slider = Access { value: Some(Range { value: 5.0, min: 0.0, max: 10.0, step: 1.0 }), ..Access::new(Role::Slider) };
-        let field = Access { text: Some(TextState { text: "Hello world".into(), caret: 2, anchor: 2, editable: true, ..Default::default() }), ..Access::new(Role::TextInput) };
+        let text = TextState { text: "Hello world".into(), caret: 2, anchor: 2, editable: true, placeholder: "Greeting".into(), ..Default::default() };
+        let field = Access { text: Some(text), ..Access::new(Role::TextInput) };
         let nodes = [
             (1, node(Access::new(Role::Button).name("OK"), None, vec![], 0.0)),
             (2, node(check, None, vec![], 50.0)),
@@ -1569,6 +1580,7 @@ mod tests {
         let field = nav(area, NAVIGATE_LAST_CHILD);
         assert_eq!(id_of(field), Some(4));
         assert_eq!(id_of(nav(field, NAVIGATE_PARENT)), Some(5));
+        assert_eq!(read_bstr(prop(simple(field), UIA_HELP_TEXT).val[0] as BSTR), "Greeting");
 
         // Runtime ids: the root's comes from its window.
         let mut sa = null_mut();

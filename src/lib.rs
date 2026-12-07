@@ -25,7 +25,7 @@ pub use platform::linux::dbus;
 pub mod prelude {
     pub use crate::app::{App, Ctx, Headless, Proxy, WindowId, run};
     pub use crate::color::Color;
-    pub use crate::event::{Key, KeyEvent, Modifiers};
+    pub use crate::event::{DragData, DragKind, Key, KeyEvent, Modifiers};
     pub use crate::geom::{Insets, Point, Radii, Rect, Size};
     pub use crate::image::Image;
     pub use crate::platform::WindowOptions;

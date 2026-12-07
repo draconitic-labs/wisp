@@ -4,7 +4,7 @@
 //! bidirectional text. Text an input method is composing is shown
 //! underlined at the caret until it is committed.
 
-use crate::event::{Cursor, Event, ImeEvent, ImeState, Key, MouseButton, PointerKind};
+use crate::event::{Cursor, DragData, DragEvent, DragKind, Event, ImeEvent, ImeState, Key, MouseButton, PointerKind};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::text::segment::{next_grapheme, prev_grapheme};
 use crate::text::unicode::{self, Category};
@@ -533,6 +533,18 @@ impl<M> Widget<M> for TextInput<M> {
             Event::Text(s) => {
                 let s = s.clone();
                 self.insert(cx, &s);
+                true
+            }
+            // Dropped text goes in where it is dropped.
+            Event::Drag(DragEvent::Over { kind, .. }) => self.on_input.is_some() && *kind == DragKind::Text,
+            Event::Drag(DragEvent::Drop { pos, data: DragData::Text(s) }) => {
+                self.end_composing(cx);
+                cx.request_focus();
+                let mut st = std::mem::take(cx.state::<EditState>());
+                st.cursor = self.hit(*pos, &st);
+                st.anchor = st.cursor;
+                *cx.state::<EditState>() = st;
+                self.insert(cx, s);
                 true
             }
             Event::Key(k) => {

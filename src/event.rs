@@ -101,6 +101,49 @@ pub enum Event {
     Access(crate::ui::access::AccessAction),
     /// Text from an input method, for the focused widget.
     Ime(ImeEvent),
+    /// A drag over the widget, from this app or another.
+    Drag(DragEvent),
+}
+
+/// What a drag carries.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragData {
+    Text(String),
+    /// Files (local paths), from a file manager or another app.
+    Files(Vec<std::path::PathBuf>),
+}
+
+impl DragData {
+    pub fn kind(&self) -> DragKind {
+        match self {
+            DragData::Text(_) => DragKind::Text,
+            DragData::Files(_) => DragKind::Files,
+        }
+    }
+}
+
+/// What a drag will most likely deliver, known before it is dropped.
+/// (A list of links reads as `Files` until it is dropped, then as text if
+/// any link is not a local file.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DragKind {
+    Text,
+    Files,
+}
+
+/// A drag, as a widget sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragEvent {
+    /// The drag is over the widget (local position). Returning true from
+    /// `event` means a drop here would be taken; the deepest widget that
+    /// does so is the target.
+    Over { pos: Point, kind: DragKind },
+    /// The drag left the widget, or ended without a drop on it.
+    Leave,
+    /// Dropped on the widget, which took the last `Over`.
+    Drop { pos: Point, data: DragData },
+    /// A drag this widget started ended, on a target that took it or not.
+    Ended { accepted: bool },
 }
 
 /// What an input method (for Chinese, Japanese, Korean and other languages

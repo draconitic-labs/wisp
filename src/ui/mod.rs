@@ -11,7 +11,7 @@ pub mod theme;
 pub mod widgets;
 
 use crate::color::Color;
-use crate::event::{Cursor, Event, ImeEvent, ImeState, Key, KeyEvent, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, DragEvent, DragKind, Event, ImeEvent, ImeState, Key, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Rect, Size};
 use crate::render::{DisplayList, FxHasher, Painter};
 use crate::text::Fonts;
@@ -315,6 +315,8 @@ into_element!(
     [M] ImageView,
     [M] Canvas,
     [M: 'static] DragArea<M>,
+    [M: 'static] DropTarget<M>,
+    [M: 'static] DragSource<M>,
     [M: 'static] widgets::chrome::Frame<M>,
 );
 
@@ -351,6 +353,8 @@ pub struct Requests {
     pub timers: Vec<(Duration, WidgetId, u64)>,
     pub window: Vec<WindowRequest>,
     pub clipboard_set: Option<String>,
+    /// A drag to start, and the widget starting it.
+    pub drag: Option<(WidgetId, DragData)>,
 }
 
 /// Window-level actions a widget can trigger (custom title bars).
@@ -526,6 +530,11 @@ impl<M> EventCx<'_, M> {
     pub fn clipboard_get(&mut self) -> Option<String> {
         self.clipboard.get()
     }
+    /// Start dragging `data` out of this widget (during a pointer press).
+    /// The widget gets `DragEvent::Ended` when it is dropped or cancelled.
+    pub fn start_drag(&mut self, data: DragData) {
+        self.req.drag = Some((self.id, data));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -554,6 +563,10 @@ pub struct UiTree<M> {
     last_click: Option<(Instant, Point, u8)>,
     pub window_focused: bool,
     pub requests: Requests,
+    /// The widget that took the drag now over the window.
+    drag_target: Option<WidgetId>,
+    /// The widget whose drag is under way.
+    drag_source: Option<WidgetId>,
 }
 
 impl<M> Default for UiTree<M> {
@@ -576,6 +589,8 @@ impl<M> Default for UiTree<M> {
             last_click: None,
             window_focused: true,
             requests: Requests::default(),
+            drag_target: None,
+            drag_source: None,
         }
     }
 }
@@ -728,6 +743,8 @@ impl<M> UiTree<M> {
         let Some(info) = self.info.get(&id).copied() else { return false };
         let ev = match ev {
             Event::Pointer(pe) => Event::Pointer(PointerEvent { pos: pe.pos - info.rect.origin(), ..*pe }),
+            Event::Drag(DragEvent::Over { pos, kind }) => Event::Drag(DragEvent::Over { pos: *pos - info.rect.origin(), kind: *kind }),
+            Event::Drag(DragEvent::Drop { pos, data }) => Event::Drag(DragEvent::Drop { pos: *pos - info.rect.origin(), data: data.clone() }),
             other => other.clone(),
         };
         let Some(root) = self.root.as_mut() else { return false };
@@ -865,6 +882,69 @@ impl<M> UiTree<M> {
         out
     }
 
+    /// A drag moved to `pos` (window coordinates). The deepest widget there
+    /// that takes it becomes the target; returns whether there is one.
+    pub fn drag_over(&mut self, pos: Point, kind: DragKind, env: &mut Env) -> (Vec<M>, bool) {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        let ev = Event::Drag(DragEvent::Over { pos, kind });
+        let mut target = None;
+        for id in self.hit_path(pos).into_iter().rev() {
+            if self.deliver(id, &ev, env, &mut out, &mut focus) {
+                target = Some(id);
+                break;
+            }
+        }
+        if target != self.drag_target {
+            if let Some(old) = self.drag_target {
+                self.deliver(old, &Event::Drag(DragEvent::Leave), env, &mut out, &mut focus);
+            }
+            self.drag_target = target;
+            self.needs_paint = true;
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        (out, target.is_some())
+    }
+
+    /// The drag left the window or was cancelled.
+    pub fn drag_leave(&mut self, env: &mut Env) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        if let Some(t) = self.drag_target.take() {
+            self.deliver(t, &Event::Drag(DragEvent::Leave), env, &mut out, &mut focus);
+            self.needs_paint = true;
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        out
+    }
+
+    /// Data dropped at `pos`: it goes to the widget that took the drag.
+    pub fn drop_data(&mut self, pos: Point, data: DragData, env: &mut Env) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        if let Some(t) = self.drag_target.take() {
+            self.deliver(t, &Event::Drag(DragEvent::Drop { pos, data }), env, &mut out, &mut focus);
+            self.needs_paint = true;
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        out
+    }
+
+    /// A drag a widget here started has ended.
+    pub fn drag_ended(&mut self, accepted: bool, env: &mut Env) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        if let Some(s) = self.drag_source.take() {
+            self.deliver(s, &Event::Drag(DragEvent::Ended { accepted }), env, &mut out, &mut focus);
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        out
+    }
+
     /// Send an input method's change to the focused widget.
     pub fn ime(&mut self, ev: ImeEvent, env: &mut Env) -> Vec<M> {
         let mut out = Vec::new();
@@ -958,6 +1038,13 @@ impl<M> UiTree<M> {
             self.needs_layout = true;
         }
         if std::mem::take(&mut self.requests.paint) {
+            self.needs_paint = true;
+        }
+        // The platform owns the pointer once a drag starts: no release
+        // comes back on Wayland.
+        if let Some((id, _)) = &self.requests.drag {
+            self.drag_source = Some(*id);
+            self.capture = None;
             self.needs_paint = true;
         }
     }

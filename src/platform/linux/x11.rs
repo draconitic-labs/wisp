@@ -3,10 +3,11 @@
 //! damaged rectangles only; the window keeps a client-side back buffer so
 //! `Expose` is answered without re-rendering.
 
+use super::dnd;
 use super::ibus::{self, Ibus, IbusEvent};
 use super::keys;
 use super::sys::{self, POLLIN, POLLOUT, PollFd};
-use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions, clip_surrounding};
 use crate::render::raster::Target;
@@ -160,6 +161,18 @@ atoms! {
     window_type = "_NET_WM_WINDOW_TYPE",
     window_type_normal = "_NET_WM_WINDOW_TYPE_NORMAL",
     incr = "INCR",
+    xdnd_aware = "XdndAware",
+    xdnd_enter = "XdndEnter",
+    xdnd_position = "XdndPosition",
+    xdnd_status = "XdndStatus",
+    xdnd_leave = "XdndLeave",
+    xdnd_drop = "XdndDrop",
+    xdnd_finished = "XdndFinished",
+    xdnd_selection = "XdndSelection",
+    xdnd_type_list = "XdndTypeList",
+    xdnd_copy = "XdndActionCopy",
+    uri_list = "text/uri-list",
+    text_plain_any = "text/plain",
 }
 
 const ATOM: u32 = 4;
@@ -180,6 +193,39 @@ struct XWin {
     mapped: bool,
     maximized: bool,
     frame_due: Option<Instant>,
+}
+
+/// The XDND version spoken (5, the latest).
+const XDND_VERSION: u32 = 5;
+/// How long a drop waits for the target's `XdndFinished`.
+const XDND_FINISH_WAIT: Duration = Duration::from_secs(5);
+
+/// A drag over one of the app's windows (XDND target side).
+struct XdndIn {
+    source: u32,
+    win: Handle,
+    version: u32,
+    /// What it will deliver and the type to ask for (none usable: refused).
+    choice: Option<(DragKind, &'static str)>,
+    /// The window's top-left corner on the screen.
+    origin: (i32, i32),
+    pos: Point,
+    accepted: bool,
+}
+
+/// The app's own drag (XDND source side).
+struct XdndOut {
+    win: Handle,
+    data: DragData,
+    /// The XDND-aware window under the pointer and its version.
+    target: Option<(u32, u32)>,
+    accepted: bool,
+    /// A position was sent and its status has not come back.
+    waiting: bool,
+    /// The newest position, to send when the status comes.
+    pending: Option<(i16, i16, u32)>,
+    /// When the drop was sent; the drag ends at `XdndFinished` or soon after.
+    dropped: Option<Instant>,
 }
 
 pub struct X11 {
@@ -223,6 +269,8 @@ pub struct X11 {
     ime_focus: Option<Handle>,
     /// What IBus was last told (`None`: no field has focus).
     ime_sent: Option<ImeState>,
+    xdnd_in: Option<XdndIn>,
+    xdnd_out: Option<XdndOut>,
 }
 
 impl X11 {
@@ -299,6 +347,8 @@ impl X11 {
             ime_want: HashMap::new(),
             ime_focus: None,
             ime_sent: None,
+            xdnd_in: None,
+            xdnd_out: None,
         };
         x.s.set_nonblocking()?;
         x.flush()?;
@@ -784,6 +834,21 @@ impl X11 {
                 if !self.wins.contains_key(&win) {
                     return Ok(());
                 }
+                // While the app drags, the press's grab brings every motion
+                // and the release here, with root coordinates.
+                if self.xdnd_out.is_some() && (code == 5 || code == 6) {
+                    let (rx, ry) = self.root_pos;
+                    if code == 6 {
+                        self.xdnd_motion(rx, ry, time);
+                    } else if detail == 1 {
+                        self.xdnd_release(time);
+                    }
+                    return Ok(());
+                }
+                if code == 2 && self.xdnd_out.is_some() && self.keysym(detail, state) == Some(0xff1b) {
+                    self.xdnd_cancel(); // Escape
+                    return Ok(());
+                }
                 match code {
                     2 => {
                         let repeat = self.last_release == Some((detail, time));
@@ -901,6 +966,10 @@ impl X11 {
             30 => self.selection_request(&m),
             33 => {
                 let (win, ty, d0) = (g32(&m, 4) as Handle, g32(&m, 8), g32(&m, 12));
+                let d = [d0, g32(&m, 16), g32(&m, 20), g32(&m, 24), g32(&m, 28)];
+                if self.xdnd_message(win, ty, d)? {
+                    return Ok(());
+                }
                 if ty == self.a.wm_protocols && d0 == self.a.wm_delete {
                     self.events.push(PlatformEvent::CloseRequested(win));
                 } else if ty == self.a.wm_protocols && d0 == self.a.net_wm_ping {
@@ -924,6 +993,9 @@ impl X11 {
         if property == 0 {
             property = target; // obsolete clients
         }
+        if selection == self.a.xdnd_selection {
+            return self.xdnd_selection_request(time, requestor, target, property);
+        }
         let text_types = [self.a.utf8, STRING, self.a.text, self.a.text_plain];
         match &self.own_clip {
             Some(_) if target == self.a.targets => {
@@ -939,6 +1011,12 @@ impl X11 {
             }
             _ => property = 0,
         }
+        self.selection_notify(time, requestor, selection, target, property);
+    }
+
+    /// Tell `requestor` its selection request was answered (property 0:
+    /// refused).
+    fn selection_notify(&mut self, time: u32, requestor: u32, selection: u32, target: u32, property: u32) {
         let mut ev = Vec::with_capacity(32);
         p8(&mut ev, 31);
         p8(&mut ev, 0);
@@ -954,6 +1032,307 @@ impl X11 {
         p32(&mut b, 0);
         b.extend_from_slice(&ev);
         self.req(25, 0, &b);
+    }
+
+    fn client_message(&mut self, dest: u32, ty: u32, data: [u32; 5]) {
+        let mut ev = Vec::with_capacity(32);
+        p8(&mut ev, 33);
+        p8(&mut ev, 32);
+        p16(&mut ev, 0);
+        p32(&mut ev, dest);
+        p32(&mut ev, ty);
+        for v in data {
+            p32(&mut ev, v);
+        }
+        let mut b = Vec::new();
+        p32(&mut b, dest);
+        p32(&mut b, 0);
+        b.extend_from_slice(&ev);
+        self.req(25, 0, &b);
+    }
+
+    /// Type atoms and the MIME names drag and drop uses for them.
+    fn mime_atoms(&self) -> [(u32, &'static str); 6] {
+        let a = &self.a;
+        [(a.uri_list, dnd::URI_LIST), (a.text_plain, "text/plain;charset=utf-8"), (a.utf8, "UTF8_STRING"), (a.text_plain_any, "text/plain"), (a.text, "TEXT"), (STRING, "STRING")]
+    }
+    fn atom_mime(&self, atom: u32) -> Option<&'static str> {
+        self.mime_atoms().into_iter().find(|(a, _)| *a == atom).map(|(_, m)| m)
+    }
+    fn mime_atom(&self, mime: &str) -> u32 {
+        self.mime_atoms().into_iter().find(|(_, m)| *m == mime).map_or(0, |(a, _)| a)
+    }
+
+    /// Ask a selection's owner for its data as `target`, waiting up to 2 s,
+    /// and keep other events for later.
+    fn fetch_selection(&mut self, requestor: u32, selection: u32, target: u32, time: u32) -> Option<Vec<u8>> {
+        let prop = self.a.wisp_sel;
+        let mut b = Vec::new();
+        p32(&mut b, requestor);
+        p32(&mut b, selection);
+        p32(&mut b, target);
+        p32(&mut b, prop);
+        p32(&mut b, time);
+        self.req(24, 0, &b);
+        self.flush().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            while let Some(m) = self.take_message() {
+                if m[0] & 0x7f == 31 && g32(&m, 8) == requestor && g32(&m, 12) == selection {
+                    if g32(&m, 20) == 0 {
+                        return None;
+                    }
+                    let (ty, data) = self.get_property(requestor, prop, 0, true).ok()?;
+                    if ty == self.a.incr {
+                        return None; // incremental transfers are not supported
+                    }
+                    return Some(data);
+                }
+                if m[0] != 1 {
+                    self.raw.push_back(m);
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let mut p = [PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 }];
+            sys::poll_fds(&mut p, left.as_millis() as i32).ok()?;
+            self.read_some().ok()?;
+        }
+    }
+
+    /// Handle an XDND client message; false if it is not one.
+    fn xdnd_message(&mut self, win: Handle, ty: u32, d: [u32; 5]) -> io::Result<bool> {
+        let a = &self.a;
+        let (enter, position, leave, drop, status, finished) = (a.xdnd_enter, a.xdnd_position, a.xdnd_leave, a.xdnd_drop, a.xdnd_status, a.xdnd_finished);
+        let from_source = |x: &Option<XdndIn>| x.as_ref().is_some_and(|x| x.source == d[0]);
+        if ty == enter {
+            self.xdnd_leave_in();
+            if !self.wins.contains_key(&win) {
+                return Ok(true);
+            }
+            let (source, version) = (d[0], d[1] >> 24);
+            let types: Vec<u32> = if d[1] & 1 != 0 {
+                let list = self.a.xdnd_type_list;
+                let (_, data) = self.get_property(source, list, ATOM, false).unwrap_or_default();
+                data.chunks_exact(4).map(|c| g32(c, 0)).collect()
+            } else {
+                d[2..].iter().copied().filter(|&t| t != 0).collect()
+            };
+            let names: Vec<&str> = types.iter().filter_map(|&t| self.atom_mime(t)).collect();
+            let choice = dnd::choose(&names);
+            let origin = self.root_origin(win).unwrap_or((0, 0));
+            self.xdnd_in = Some(XdndIn { source, win, version, choice, origin, pos: Point::ZERO, accepted: false });
+        } else if ty == position {
+            let scale = self.scale;
+            let Some(x) = self.xdnd_in.as_mut().filter(|x| x.source == d[0]) else { return Ok(true) };
+            let (rx, ry) = ((d[2] >> 16) as i16 as i32, d[2] as i16 as i32);
+            x.pos = Point::new((rx - x.origin.0) as f32 / scale, (ry - x.origin.1) as f32 / scale);
+            let (w, p) = (x.win, x.pos);
+            match x.choice {
+                Some((kind, _)) => self.events.push(PlatformEvent::DragOver(w, p, kind)),
+                None => self.xdnd_status(w, false),
+            }
+        } else if ty == leave {
+            if from_source(&self.xdnd_in) {
+                self.xdnd_leave_in();
+            }
+        } else if ty == drop {
+            if from_source(&self.xdnd_in) {
+                let version = self.xdnd_in.as_ref().map_or(0, |x| x.version);
+                // Version 0 sends no time.
+                let time = if version >= 1 { d[2] } else { self.last_time };
+                self.xdnd_drop_in(time);
+            }
+        } else if ty == status {
+            // A target answering the app's own drag.
+            let Some(o) = self.xdnd_out.as_mut().filter(|o| o.target.map(|t| t.0) == Some(d[0])) else { return Ok(true) };
+            o.accepted = d[1] & 1 != 0;
+            o.waiting = false;
+            if let Some((x, y, t)) = o.pending.take() {
+                self.xdnd_position(x, y, t);
+                let _ = self.flush();
+            }
+        } else if ty == finished {
+            if let Some(o) = self.xdnd_out.take_if(|o| o.dropped.is_some() && o.target.map(|t| t.0) == Some(d[0])) {
+                // Before version 5 the target does not say.
+                let accepted = if o.target.map_or(0, |t| t.1) >= 5 { d[1] & 1 != 0 } else { o.accepted };
+                self.events.push(PlatformEvent::DragEnded(o.win, accepted));
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Answer the source of the drag over `win`.
+    fn xdnd_status(&mut self, win: Handle, accept: bool) {
+        let Some(x) = self.xdnd_in.as_mut().filter(|x| x.win == win) else { return };
+        x.accepted = accept && x.choice.is_some();
+        let (source, accepted) = (x.source, x.accepted);
+        let action = if accepted { self.a.xdnd_copy } else { 0 };
+        // Bit 1: send every position, not only outside a rectangle.
+        let status = self.a.xdnd_status;
+        self.client_message(source, status, [win as u32, accepted as u32 | 2, 0, 0, action]);
+        let _ = self.flush();
+    }
+
+    fn xdnd_leave_in(&mut self) {
+        if let Some(x) = self.xdnd_in.take() {
+            if x.choice.is_some() {
+                self.events.push(PlatformEvent::DragLeave(x.win));
+            }
+        }
+    }
+
+    /// Fetch what was dropped, hand it to the window and tell the source.
+    fn xdnd_drop_in(&mut self, time: u32) {
+        let Some(x) = self.xdnd_in.take() else { return };
+        let data = match x.choice.filter(|_| x.accepted) {
+            // The app's own drag: it could not answer its own request
+            // while waiting for the answer.
+            Some(_) if self.xdnd_out.is_some() => self.xdnd_out.as_ref().map(|o| o.data.clone()),
+            Some((_, mime)) => {
+                let (target, sel) = (self.mime_atom(mime), self.a.xdnd_selection);
+                self.fetch_selection(x.win as u32, sel, target, time).map(|b| dnd::decode(mime, &b))
+            }
+            None => None,
+        };
+        let ok = data.is_some();
+        let (finished, action) = (self.a.xdnd_finished, if ok { self.a.xdnd_copy } else { 0 });
+        self.client_message(x.source, finished, [x.win as u32, ok as u32, action, 0, 0]);
+        let _ = self.flush();
+        match data {
+            Some(d) => self.events.push(PlatformEvent::Drop(x.win, x.pos, d)),
+            None if x.choice.is_some() => self.events.push(PlatformEvent::DragLeave(x.win)),
+            None => {}
+        }
+    }
+
+    /// The XDND-aware window at a root position, and its version: the
+    /// top-level under the pointer, or under a window manager's frame.
+    fn xdnd_target_at(&mut self, x: i16, y: i16) -> Option<(u32, u32)> {
+        let mut w = self.root;
+        for _ in 0..8 {
+            let mut b = Vec::new();
+            p32(&mut b, self.root);
+            p32(&mut b, w);
+            p16(&mut b, x as u16);
+            p16(&mut b, y as u16);
+            let seq = self.req(40, 0, &b);
+            let child = g32(&self.reply(seq).ok()?, 8);
+            if child == 0 {
+                return None;
+            }
+            let aware = self.a.xdnd_aware;
+            if let Ok((_, v)) = self.get_property(child, aware, ATOM, false) {
+                if v.len() >= 4 {
+                    return Some((child, g32(&v, 0)));
+                }
+            }
+            w = child;
+        }
+        None
+    }
+
+    /// The pointer moved during the app's drag (root coordinates).
+    fn xdnd_motion(&mut self, x: i16, y: i16, time: u32) {
+        let Some(o) = self.xdnd_out.as_ref().filter(|o| o.dropped.is_none()) else { return };
+        let (win, old) = (o.win as u32, o.target);
+        let types: Vec<u32> = dnd::offered(&o.data).into_iter().map(|m| self.mime_atom(m)).filter(|&a| a != 0).collect();
+        let found = self.xdnd_target_at(x, y);
+        if found.map(|t| t.0) != old.map(|t| t.0) {
+            if let Some((t, _)) = old {
+                let leave = self.a.xdnd_leave;
+                self.client_message(t, leave, [win, 0, 0, 0, 0]);
+            }
+            if let Some((t, v)) = found {
+                let mut d = [win, v.min(XDND_VERSION) << 24, 0, 0, 0];
+                if types.len() > 3 {
+                    d[1] |= 1;
+                    let list = self.a.xdnd_type_list;
+                    self.change_property(win, list, ATOM, 32, &Self::atoms_bytes(&types));
+                }
+                for (i, &ty) in types.iter().take(3).enumerate() {
+                    d[2 + i] = ty;
+                }
+                let enter = self.a.xdnd_enter;
+                self.client_message(t, enter, d);
+            }
+            if let Some(o) = &mut self.xdnd_out {
+                o.target = found;
+                o.accepted = false;
+                o.waiting = false;
+                o.pending = None;
+            }
+        }
+        // One position at a time: the next waits for the target's status.
+        match &mut self.xdnd_out {
+            Some(o) if found.is_some() && o.waiting => o.pending = Some((x, y, time)),
+            Some(_) if found.is_some() => self.xdnd_position(x, y, time),
+            _ => {}
+        }
+        let _ = self.flush();
+    }
+
+    fn xdnd_position(&mut self, x: i16, y: i16, time: u32) {
+        let Some(o) = self.xdnd_out.as_mut() else { return };
+        let Some((t, _)) = o.target else { return };
+        o.waiting = true;
+        let win = o.win as u32;
+        let (position, copy) = (self.a.xdnd_position, self.a.xdnd_copy);
+        self.client_message(t, position, [win, 0, ((x as u16 as u32) << 16) | y as u16 as u32, time, copy]);
+    }
+
+    /// The button was released during the app's drag.
+    fn xdnd_release(&mut self, time: u32) {
+        let Some(o) = self.xdnd_out.as_mut().filter(|o| o.dropped.is_none()) else { return };
+        match o.target {
+            Some((t, _)) if o.accepted => {
+                o.dropped = Some(Instant::now());
+                let win = o.win as u32;
+                let drop = self.a.xdnd_drop;
+                self.client_message(t, drop, [win, 0, time, 0, 0]);
+                let _ = self.flush();
+            }
+            _ => self.xdnd_cancel(),
+        }
+    }
+
+    /// End the app's drag without a drop.
+    fn xdnd_cancel(&mut self) {
+        let Some(o) = self.xdnd_out.take() else { return };
+        if let Some((t, _)) = o.target {
+            let leave = self.a.xdnd_leave;
+            self.client_message(t, leave, [o.win as u32, 0, 0, 0, 0]);
+        }
+        self.events.push(PlatformEvent::DragEnded(o.win, false));
+        let _ = self.flush();
+    }
+
+    /// Serve the app's drag data to the target that asks for it.
+    fn xdnd_selection_request(&mut self, time: u32, requestor: u32, target: u32, mut property: u32) {
+        let sel = self.a.xdnd_selection;
+        match self.xdnd_out.as_ref().map(|o| o.data.clone()) {
+            Some(data) if target == self.a.targets => {
+                let mut list = vec![self.a.targets];
+                list.extend(dnd::offered(&data).into_iter().map(|m| self.mime_atom(m)));
+                self.change_property(requestor, property, ATOM, 32, &Self::atoms_bytes(&list));
+            }
+            Some(data) => match self.atom_mime(target).filter(|m| dnd::offered(&data).contains(m)) {
+                Some(mime) => {
+                    let mut bytes = dnd::encode(&data, mime);
+                    // Without INCR the data must fit in one request.
+                    bytes.truncate(self.max_req.saturating_sub(64));
+                    let ty = if target == self.a.text { STRING } else { target };
+                    self.change_property(requestor, property, ty, 8, &bytes);
+                }
+                None => property = 0,
+            },
+            None => property = 0,
+        }
+        self.selection_notify(time, requestor, sel, target, property);
     }
 
     fn drain(&mut self) -> io::Result<()> {
@@ -1037,6 +1416,8 @@ impl Backend for X11 {
         self.change_property(id, wp, ATOM, 32, &protos);
         let pid = self.a.net_wm_pid;
         self.change_property(id, pid, CARDINAL, 32, &std::process::id().to_le_bytes());
+        let aware = self.a.xdnd_aware;
+        self.change_property(id, aware, ATOM, 32, &XDND_VERSION.to_le_bytes());
         self.change_property(id, WM_CLIENT_MACHINE, STRING, 8, sys::hostname().as_bytes());
         let (wt, wtn) = (self.a.window_type, self.a.window_type_normal);
         self.change_property(id, wt, ATOM, 32, &wtn.to_le_bytes());
@@ -1069,6 +1450,12 @@ impl Backend for X11 {
     }
 
     fn destroy_window(&mut self, h: Handle) {
+        if self.xdnd_in.as_ref().is_some_and(|x| x.win == h) {
+            self.xdnd_in = None;
+        }
+        if self.xdnd_out.as_ref().is_some_and(|o| o.win == h) {
+            self.xdnd_cancel();
+        }
         self.ime_want.remove(&h);
         if self.ime_focus == Some(h) {
             self.ime_focus = None;
@@ -1173,6 +1560,10 @@ impl Backend for X11 {
                     deadline = Some(deadline.map_or(d, |x| x.min(d)));
                 }
             }
+            if let Some(t) = self.xdnd_out.as_ref().and_then(|o| o.dropped) {
+                let d = t + XDND_FINISH_WAIT;
+                deadline = Some(deadline.map_or(d, |x| x.min(d)));
+            }
             let ms = deadline.map(|d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32).unwrap_or(-1);
             // IBus's socket is polled only when IBus is in use.
             let ibus_fd = self.ibus.as_ref().map_or(-1, |ib| ib.fd());
@@ -1196,6 +1587,9 @@ impl Backend for X11 {
             self.drain()?;
         }
         let now = Instant::now();
+        if let Some(o) = self.xdnd_out.take_if(|o| o.dropped.is_some_and(|t| now >= t + XDND_FINISH_WAIT)) {
+            self.events.push(PlatformEvent::DragEnded(o.win, o.accepted));
+        }
         for (h, w) in self.wins.iter_mut() {
             if w.frame_due.is_some_and(|d| d <= now) {
                 w.frame_due = None;
@@ -1223,6 +1617,20 @@ impl Backend for X11 {
         }
     }
 
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        self.xdnd_status(w, accept);
+    }
+
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        let mut b = Vec::new();
+        p32(&mut b, w as u32);
+        p32(&mut b, self.a.xdnd_selection);
+        p32(&mut b, self.last_time);
+        self.req(22, 0, &b);
+        self.xdnd_out = Some(XdndOut { win: w, data, target: None, accepted: false, waiting: false, pending: None, dropped: None });
+        let _ = self.flush();
+    }
+
     fn clipboard_set(&mut self, text: String) {
         let mut b = Vec::new();
         p32(&mut b, self.clip_window);
@@ -1237,41 +1645,9 @@ impl Backend for X11 {
         if let Some(t) = &self.own_clip {
             return Some(t.clone());
         }
-        let mut b = Vec::new();
-        p32(&mut b, self.clip_window);
-        p32(&mut b, self.a.clipboard);
-        p32(&mut b, self.a.utf8);
-        p32(&mut b, self.a.wisp_sel);
-        p32(&mut b, self.last_time);
-        self.req(24, 0, &b);
-        self.flush().ok()?;
-        // Wait for SelectionNotify, keeping other events for later.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            while let Some(m) = self.take_message() {
-                if m[0] & 0x7f == 31 && g32(&m, 8) == self.clip_window {
-                    if g32(&m, 20) == 0 {
-                        return None;
-                    }
-                    let (w, p) = (self.clip_window, self.a.wisp_sel);
-                    let (ty, data) = self.get_property(w, p, 0, true).ok()?;
-                    if ty == self.a.incr {
-                        return None; // incremental transfers are not supported
-                    }
-                    return Some(String::from_utf8_lossy(&data).into_owned());
-                }
-                if m[0] != 1 {
-                    self.raw.push_back(m);
-                }
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            let mut p = [PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, left.as_millis() as i32).ok()?;
-            self.read_some().ok()?;
-        }
+        let (w, sel, utf8, time) = (self.clip_window, self.a.clipboard, self.a.utf8, self.last_time);
+        let data = self.fetch_selection(w, sel, utf8, time)?;
+        Some(String::from_utf8_lossy(&data).into_owned())
     }
 }
 

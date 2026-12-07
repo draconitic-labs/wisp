@@ -6,8 +6,8 @@ pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-use crate::event::{Cursor, ImeEvent, ImeState, KeyEvent, PointerEvent};
-use crate::geom::{IRect, Size};
+use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent};
+use crate::geom::{IRect, Point, Size};
 use crate::render::raster::Target;
 use crate::ui::access::{AccessAction, AccessTree};
 use crate::ui::{WidgetId, WindowRequest};
@@ -82,6 +82,15 @@ pub enum PlatformEvent {
     Access(Handle, WidgetId, AccessAction),
     /// An input method changed the focused text.
     Ime(Handle, ImeEvent),
+    /// A drag entered or moved over the window (window coordinates). The
+    /// app answers with `drag_status`.
+    DragOver(Handle, Point, DragKind),
+    /// The drag left the window or was cancelled.
+    DragLeave(Handle),
+    /// Data dropped on the window, after `drag_status` took it.
+    Drop(Handle, Point, DragData),
+    /// A drag started with `start_drag` ended; whether a target took it.
+    DragEnded(Handle, bool),
 }
 
 /// Wakes the event loop from another thread.
@@ -119,6 +128,12 @@ pub trait Backend {
     /// Tell the input method about the window's focused text field, or
     /// that it has none.
     fn set_ime(&mut self, _w: Handle, _state: Option<ImeState>) {}
+    /// Answer the last `DragOver`: whether a drop there would be taken.
+    fn drag_status(&mut self, _w: Handle, _accept: bool) {}
+    /// Start dragging `data` out of the window. Called while a pointer
+    /// button is held; `DragEnded` follows (never, on a backend without
+    /// drag and drop).
+    fn start_drag(&mut self, _w: Handle, _data: DragData) {}
 }
 
 /// At most `MAX_SURROUNDING` bytes of `text` around the caret, on character

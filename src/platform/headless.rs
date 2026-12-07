@@ -2,7 +2,7 @@
 //! snapshot tests, screenshots and rendering without a display.
 
 use super::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
-use crate::event::{Cursor, ImeState};
+use crate::event::{Cursor, DragData, ImeState};
 use crate::geom::IRect;
 use crate::render::Pixmap;
 use crate::render::raster::Target;
@@ -31,11 +31,15 @@ pub struct HeadlessBackend {
     pub requests: Vec<(Handle, WindowRequest)>,
     /// What the input method was last told, per window.
     pub ime: HashMap<Handle, ImeState>,
+    /// The answer to the last drag over each window.
+    pub drag_accepted: HashMap<Handle, bool>,
+    /// Drags started from each window and not yet ended.
+    pub drags: HashMap<Handle, DragData>,
 }
 
 impl HeadlessBackend {
     pub fn new(scale: f32) -> Self {
-        HeadlessBackend { windows: HashMap::new(), next: 1, scale, pending: Vec::new(), clipboard: None, requests: Vec::new(), ime: HashMap::new() }
+        HeadlessBackend { windows: HashMap::new(), next: 1, scale, pending: Vec::new(), clipboard: None, requests: Vec::new(), ime: HashMap::new(), drag_accepted: HashMap::new(), drags: HashMap::new() }
     }
 }
 
@@ -100,5 +104,11 @@ impl Backend for HeadlessBackend {
             Some(st) => self.ime.insert(w, st),
             None => self.ime.remove(&w),
         };
+    }
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        self.drag_accepted.insert(w, accept);
+    }
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        self.drags.insert(w, data);
     }
 }

@@ -1,6 +1,7 @@
 //! Native desktop integration: notifications, the system file dialogs and
-//! opening links, all through D-Bus. Each call runs on a background task so
-//! the window stays responsive while a dialog is open.
+//! opening links, through D-Bus on Linux and the shell on Windows. Each call
+//! runs on a background task so the window stays responsive while a dialog
+//! is open.
 
 use std::path::PathBuf;
 use wisp::desktop::{self, FileDialog};
@@ -32,7 +33,7 @@ impl App for Demo {
     fn update(&mut self, msg: Msg, cx: &mut Ctx<Msg>) {
         match msg {
             Msg::Notify => cx.spawn(|| {
-                Msg::Done(match desktop::notify("Wisp", "Hello from wisp", "Sent over D-Bus by a 0-dependency binary.", None) {
+                Msg::Done(match desktop::notify("Wisp", "Hello from wisp", "Sent by a 0-dependency binary.", None) {
                     Ok(id) => format!("notification #{id} shown"),
                     Err(e) => format!("notify failed: {e}"),
                 })

@@ -2,7 +2,8 @@
 //! window's content is a view of our own class whose layer shows the
 //! software renderer's pixels as a Core Graphics image; keyboard and mouse
 //! input arrive as the view's event methods, input methods through
-//! `NSTextInputClient`, and the clipboard is the general pasteboard. There
+//! `NSTextInputClient`, drags as its dragging methods (`dnd.rs`), and the
+//! clipboard is the general pasteboard. There
 //! is no C or Objective-C library of our own in between: messages go
 //! through `objc_msgSend` (see `objc.rs`).
 //!
@@ -10,10 +11,11 @@
 //! headers (AppKit, Foundation, Core Graphics, Quartz Core, HIToolbox's
 //! `Events.h` for key codes).
 
+mod dnd;
 pub(crate) mod objc;
 
 use super::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
-use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::render::raster::Target;
 use crate::ui::{ResizeEdge, WindowRequest};
@@ -134,6 +136,7 @@ struct Win {
     marked: String,
     /// While a key goes through the input method: what it made of it.
     key: Option<KeyText>,
+    drop: dnd::DropState,
 }
 
 #[derive(Default)]
@@ -174,6 +177,23 @@ fn push(view: Id, ev: PlatformEvent) {
 fn app() -> Id {
     // SAFETY: sharedApplication takes nothing and returns the application.
     unsafe { send!(class(c"NSApplication"), c"sharedApplication") }
+}
+
+/// End the event loop's wait, from any thread: an application-defined
+/// event, which AppKit's documentation of postEvent:atStart: allows posting
+/// from other threads.
+fn wake(app: Id) {
+    let _pool = Pool::new();
+    // SAFETY: the arguments are those of
+    // otherEventWithType:location:modifierFlags:timestamp:windowNumber:
+    // context:subtype:data1:data2: (NSEvent.h); the application object lives
+    // as long as the process.
+    unsafe {
+        let e: Id = send!(class(c"NSEvent"), c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:", APPLICATION_DEFINED, NSPoint::default(), 0usize, 0.0f64, 0isize, NIL, WAKE, 0isize, 0isize);
+        if !e.is_null() {
+            call!(app, c"postEvent:atStart:", e, NO);
+        }
+    }
 }
 
 fn mods_of(flags: usize) -> Modifiers {
@@ -691,6 +711,7 @@ fn view_class() -> Id {
             c.method(c"windowDidBecomeKey:", became_key as *const c_void, "v@:@");
             c.method(c"windowDidResignKey:", resigned_key as *const c_void, "v@:@");
         }
+        dnd::methods(&mut c);
         c.protocol(c"NSTextInputClient");
         c.protocol(c"NSWindowDelegate");
         c.register() as usize
@@ -932,6 +953,7 @@ impl Backend for Mac {
             let area: Id = send!(area, c"initWithRect:options:owner:userInfo:", NSRect::default(), options, view, NIL);
             call!(view, c"addTrackingArea:", area);
             call!(area, c"release");
+            dnd::register(view);
             call!(window, c"center");
             (window, view, layer)
         };
@@ -952,6 +974,7 @@ impl Backend for Mac {
             ime: None,
             marked: String::new(),
             key: None,
+            drop: dnd::DropState::default(),
         };
         with(|s| s.wins.insert(view as usize, win));
         // SAFETY: the window and view made above.
@@ -1138,22 +1161,7 @@ impl Backend for Mac {
 
     fn waker(&self) -> Waker {
         let app = self.app as usize;
-        Arc::new(move || {
-            let _pool = Pool::new();
-            // An application-defined event ends the wait; AppKit's
-            // documentation of postEvent:atStart: allows posting from other
-            // threads.
-            // SAFETY: the arguments are those of
-            // otherEventWithType:location:modifierFlags:timestamp:
-            // windowNumber:context:subtype:data1:data2: (NSEvent.h); the
-            // application object lives as long as the process.
-            unsafe {
-                let e: Id = send!(class(c"NSEvent"), c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:", APPLICATION_DEFINED, NSPoint::default(), 0usize, 0.0f64, 0isize, NIL, WAKE, 0isize, 0isize);
-                if !e.is_null() {
-                    call!(app as Id, c"postEvent:atStart:", e, NO);
-                }
-            }
-        })
+        Arc::new(move || wake(app as Id))
     }
 
     fn clipboard_set(&mut self, text: String) {
@@ -1204,6 +1212,18 @@ impl Backend for Mac {
             if state.is_some() {
                 call!(ctx, c"invalidateCharacterCoordinates");
             }
+        }
+    }
+
+    fn drag_status(&mut self, w: Handle, accept: bool) {
+        with_win(w as usize as Id, |x, _| x.drop.answer(accept));
+    }
+
+    fn start_drag(&mut self, w: Handle, data: DragData) {
+        let view = w as usize as Id;
+        let Some(at) = with_win(view, |x, _| x.pointer) else { return };
+        if !dnd::start(view, at, data) {
+            push(view, PlatformEvent::DragEnded(w, false));
         }
     }
 }

@@ -18,7 +18,7 @@ fn main() {
 mod probe {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
-    use wisp::event::ImeState;
+    use wisp::event::{DragData, ImeState};
     use wisp::geom::Rect;
     use wisp::platform::{Backend, PlatformEvent, Waker, WindowOptions, default_backend};
     use wisp::ui::WindowRequest;
@@ -27,6 +27,10 @@ mod probe {
         ClipboardSet(&'static str),
         ClipboardGet,
         TextField,
+        /// Whether drags over the window would be taken.
+        Accept(bool),
+        /// Start dragging this out, from the button held down.
+        Drag(DragData),
         Maximize,
         Quit,
     }
@@ -63,6 +67,7 @@ mod probe {
         std::thread::spawn(move || driver(tx, waker, ready_rx));
         let mut ready = Some(ready_tx);
         let mut out = Vec::new();
+        let mut accept = false;
         loop {
             out.clear();
             b.wait(Some(Duration::from_secs(90)), &mut out).expect("wait");
@@ -78,6 +83,8 @@ mod probe {
                             let _ = r.send(());
                         }
                     }
+                    PlatformEvent::DragOver(..) => b.drag_status(w, accept),
+                    PlatformEvent::DragEnded(_, taken) => println!("drag ended: taken={taken}"),
                     PlatformEvent::CloseRequested(_) => {
                         println!("close requested");
                         b.destroy_window(w);
@@ -97,6 +104,8 @@ mod probe {
                         b.set_ime(w, Some(ImeState { caret: Rect::new(20.0, 20.0, 2.0, 16.0), ..Default::default() }));
                         println!("text field focused");
                     }
+                    Cmd::Accept(a) => accept = a,
+                    Cmd::Drag(d) => b.start_drag(w, d),
                     Cmd::Maximize => b.window_request(w, WindowRequest::ToggleMaximize),
                     Cmd::Quit => {
                         println!("quitting");
@@ -174,6 +183,31 @@ mod probe {
         pause(300);
         send(Cmd::ClipboardGet);
         pause(500);
+        // Drags within the window, which is both their source and their
+        // destination: text taken, a file taken, then text refused.
+        let file = std::env::temp_dir().join("wisp-probe-drop.txt");
+        let _ = std::fs::write(&file, "dropped");
+        let drags = [("text", DragData::Text("dragged text".into()), true), ("a file", DragData::Files(vec![file]), true), ("text, refused", DragData::Text("refused text".into()), false)];
+        for (what, data, accept) in drags {
+            println!("driver: drag {what}");
+            send(Cmd::Accept(accept));
+            let from = post::CGPoint { x: c.x - 100.0, y: c.y };
+            post::mouse(post::MOUSE_MOVED, from);
+            pause(200);
+            post::mouse(post::LEFT_DOWN, from);
+            pause(300);
+            send(Cmd::Drag(data));
+            pause(300);
+            for i in 1..=20 {
+                post::mouse(post::LEFT_DRAGGED, post::CGPoint { x: from.x + 10.0 * i as f64, y: from.y });
+                pause(30);
+            }
+            // AppKit asks again while the pointer rests, by when the app
+            // has answered.
+            pause(1000);
+            post::mouse(post::LEFT_UP, post::CGPoint { x: from.x + 200.0, y: from.y });
+            pause(1000);
+        }
         println!("driver: wake");
         waker();
         pause(500);
@@ -213,6 +247,7 @@ mod probe {
         pub const LEFT_DOWN: u32 = 1;
         pub const LEFT_UP: u32 = 2;
         pub const MOUSE_MOVED: u32 = 5;
+        pub const LEFT_DRAGGED: u32 = 6;
         const HID_TAP: u32 = 0;
         const UNIT_LINE: u32 = 1;
 

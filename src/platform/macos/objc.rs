@@ -273,6 +273,18 @@ pub fn ns_array(items: &[Id]) -> Id {
     unsafe { send!(class(c"NSArray"), c"arrayWithObjects:count:", items.as_ptr(), items.len()) }
 }
 
+/// The objects of an `NSArray`; none for nil.
+pub fn array_items(a: Id) -> Vec<Id> {
+    if a.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `a` is a live array, read at indexes below its count.
+    unsafe {
+        let n: usize = send!(a, c"count");
+        (0..n).map(|i| send!(a, c"objectAtIndex:", i)).collect()
+    }
+}
+
 /// Length in UTF-16 code units, the unit of `NSString` ranges.
 pub fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()

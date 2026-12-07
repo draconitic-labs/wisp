@@ -1,5 +1,6 @@
 //! Native desktop integration: notifications, the system file dialogs and
-//! opening links, through D-Bus on Linux and the shell on Windows. Each call
+//! opening links, through D-Bus on Linux, the shell on Windows and AppKit on
+//! macOS. Each call
 //! runs on a background task so the window stays responsive while a dialog
 //! is open.
 

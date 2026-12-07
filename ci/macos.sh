@@ -2,8 +2,10 @@
 # Run the probe (ci/probe) against wisp's macOS backend and check, from its
 # log, that real input reached the app as the events it should be. Then run
 # the form app and inspect it from another process through the
-# accessibility API, as a screen reader would (ci/probe/src/bin/ax.rs).
-# Output: probe.log, form.log, ax.log and screenshots in shots/.
+# accessibility API, as a screen reader would (ci/probe/src/bin/ax.rs), and
+# check wisp::desktop's panels, notifications and opening of files and links
+# (ci/probe/src/bin/desk.rs).
+# Output: probe.log, form.log, ax.log, desk.log and screenshots in shots/.
 set -u
 mkdir -p shots
 export WISP_PROBE_SHOTS="$PWD/shots"
@@ -68,4 +70,27 @@ check "slider value reached the app" "msg Volume(7.0)" form.log
 check "slider step reached the app" "msg Volume(8.0)" form.log
 check "typing into the focused field" "msg Name(\"hello\")" form.log
 check "typing into the password field" "msg Secret of 2 characters" form.log
+
+# Desktop integration.
+"$bin/desk" > desk.log 2>&1 &
+desk=$!
+for _ in $(seq 1 150); do
+    sleep 1
+    kill -0 "$desk" 2>/dev/null || break
+done
+if kill -0 "$desk" 2>/dev/null; then
+    echo "desk did not finish in 150 s"
+    kill "$desk"
+fi
+cat desk.log
+check "notification shown" "notify: Ok(1)" desk.log
+check "notification without a body" "notify, summary only: Ok(7)" desk.log
+check "save panel answered" "wisp-desk/saved.txt\")))" desk.log
+check "save panel cancelled" "save cancelled: Ok(None)" desk.log
+check "open panel answered" "wisp-desk/pick.txt\"]))" desk.log
+check "open panel cancelled" "open cancelled: Ok([])" desk.log
+check "modal panel on the main thread" "modal open: Ok([])" desk.log
+check "a missing file is not found" "open missing file: Err(NotFound)" desk.log
+check "an unknown scheme has no application" "open unknown scheme: Err(" desk.log
+check "a file opens" "open file: Ok(())" desk.log
 exit $fail

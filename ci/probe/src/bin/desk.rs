@@ -168,6 +168,7 @@ mod desk {
             fn CFArrayGetCount(a: Ref) -> isize;
             fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
             fn CFEqual(a: Ref, b: Ref) -> u8;
+            fn CFStringGetCString(s: Ref, buf: *mut u8, size: isize, encoding: u32) -> u8;
             fn CFRelease(r: Ref);
         }
 
@@ -220,15 +221,33 @@ mod desk {
             None
         }
 
-        /// Press the focused window's button titled `title`; what happened.
+        /// A string attribute, for the log.
+        fn text(el: &Cf, name: &str) -> String {
+            let Ok(v) = attr(el, name) else { return "-".into() };
+            let mut buf = [0u8; 256];
+            // SAFETY: a live string, if it is one, into a buffer of its size.
+            if unsafe { CFStringGetCString(v.0, buf.as_mut_ptr(), buf.len() as isize, 0x0800_0100) } == 0 {
+                return "?".into();
+            }
+            String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned()
+        }
+
+        /// Press a button titled `title` in any of this app's windows; what
+        /// happened.
         pub fn press_button(title: &str) -> String {
             // SAFETY: creates an element for this process.
             let app = Cf(unsafe { AXUIElementCreateApplication(std::process::id() as i32) });
-            let win = match attr(&app, "AXFocusedWindow") {
+            let wins = match attr(&app, "AXWindows") {
                 Ok(w) => w,
-                Err(e) => return format!("no focused window (error {e})"),
+                Err(e) => return format!("no windows (error {e})"),
             };
-            let Some(b) = find(&win, title, 12) else { return format!("no button titled {title}") };
+            // SAFETY: AXWindows is an array of elements, each retained here
+            // for the `Cf` that releases it.
+            let wins: Vec<Cf> = (0..unsafe { CFArrayGetCount(wins.0) }).map(|i| Cf(unsafe { super::post::retain(CFArrayGetValueAtIndex(wins.0, i)) })).collect();
+            let Some(b) = wins.iter().find_map(|w| find(w, title, 12)) else {
+                let seen: Vec<String> = wins.iter().map(|w| format!("{} {:?}", text(w, "AXRole"), text(w, "AXTitle"))).collect();
+                return format!("no button titled {title} in {seen:?}");
+            };
             // SAFETY: a live element and action name.
             match unsafe { AXUIElementPerformAction(b.0, string("AXPress").0) } {
                 0 => "pressed".into(),

@@ -160,7 +160,9 @@ mod probe {
         pause(300);
         post::key(0x0E, 0);
         pause(500);
-        println!("driver: left arrow");
+        println!("driver: option-e then left arrow");
+        post::key(0x0E, OPTION);
+        pause(300);
         post::key(0x7B, 0);
         pause(500);
         send(Cmd::ClipboardSet("wisp-out"));
@@ -264,7 +266,9 @@ mod probe {
             for down in [true, false] {
                 // SAFETY: no source; the event is live until posted.
                 let e = unsafe { CGEventCreateKeyboardEvent(null(), code, down) };
-                if !e.is_null() && flags != 0 {
+                // Always set: a new event otherwise carries the modifiers
+                // of the events posted before it.
+                if !e.is_null() {
                     // SAFETY: as above.
                     unsafe { CGEventSetFlags(e, flags) };
                 }

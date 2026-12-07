@@ -2,7 +2,7 @@
 
 pub mod app;
 pub mod color;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod desktop;
 pub mod event;
 pub mod geom;

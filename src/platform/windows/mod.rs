@@ -4,9 +4,9 @@
 //! screen readers through UI Automation. It calls the system's DLLs
 //! directly; there is no C library in between.
 
-mod com;
+pub(crate) mod com;
 mod dnd;
-mod sys;
+pub(crate) mod sys;
 mod uia;
 
 use super::{Backend, Handle, PlatformEvent, Waker, WindowOptions};

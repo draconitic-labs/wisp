@@ -142,6 +142,8 @@ struct KeyText {
     text: Option<String>,
     /// The input method took the key (composed or committed with it).
     taken: bool,
+    /// The input method passed the key on as a command (moveLeft:...).
+    command: bool,
 }
 
 impl Win {
@@ -421,11 +423,15 @@ extern "C" fn key_down(this: Id, _sel: Sel, e: Id) {
         // SAFETY: the view handles interpretKeyEvents: as an NSResponder; the
         // array holds the live event.
         unsafe { call!(this, c"interpretKeyEvents:", ns_array(&[e])) };
-        let Some(k) = with_win(this, |w, _| w.key.take()).flatten() else { return };
-        if composing || k.taken {
+        let Some((k, still)) = with_win(this, |w, _| w.key.take().map(|k| (k, !w.marked.is_empty()))).flatten() else { return };
+        // A key the input method turned into a command is the app's, even
+        // when it first ended composing (an arrow after a dead key commits
+        // the accent, then moves).
+        let passed_on = k.command && !still;
+        if !passed_on && (composing || k.taken) {
             return;
         }
-        k.text
+        k.text.filter(|_| !passed_on)
     } else {
         typed(&chars)
     };
@@ -601,8 +607,14 @@ extern "C" fn character_index(_this: Id, _sel: Sel, _p: NSPoint) -> usize {
 }
 
 /// Commands the input method makes of keys (moveLeft:, insertNewline:...)
-/// are sent as the keys themselves; nothing more to do (and no beep).
-extern "C" fn do_command(_this: Id, _sel: Sel, _command: Sel) {}
+/// are sent as the keys themselves (and nothing beeps).
+extern "C" fn do_command(this: Id, _sel: Sel, _command: Sel) {
+    with_win(this, |w, _| {
+        if let Some(k) = w.key.as_mut() {
+            k.command = true;
+        }
+    });
+}
 
 // NSWindowDelegate: the view is its window's delegate.
 

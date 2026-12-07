@@ -1,0 +1,40 @@
+#!/bin/bash
+# Run the probe (ci/probe) against wisp's macOS backend and check, from its
+# log, that real input reached the app as the events it should be.
+# Output: probe.log and screenshots in shots/.
+set -u
+mkdir -p shots
+export WISP_PROBE_SHOTS="$PWD/shots"
+cargo build --manifest-path ci/probe/Cargo.toml || exit 1
+"${CARGO_TARGET_DIR:-ci/probe/target}/debug/probe" > probe.log 2>&1 &
+pid=$!
+# macOS has no timeout(1): give the probe 90 seconds.
+for _ in $(seq 1 90); do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null || break
+done
+if kill -0 "$pid" 2>/dev/null; then
+    echo "the probe did not finish in 90 s"
+    kill "$pid"
+fi
+cat probe.log
+fail=0
+check() {
+    if grep -qF -- "$2" probe.log; then echo "ok   $1"; else echo "FAIL $1 (no line with: $2)"; fail=1; fi
+}
+check "window configured" "event Configure"
+check "window focused" ", true)"
+check "pointer down" "kind: Down(Left)"
+check "pointer up" "kind: Up(Left)"
+check "wheel" "kind: Wheel"
+check "key a with its text" "key: Char('a'), text: Some(\"a\")"
+check "key b through the input method" "key: Char('b'), text: Some(\"b\")"
+check "dead key composes" "Preedit { text: \"´\""
+check "dead key commits" "Commit(\"é\")"
+check "arrow without text" "key: Left, text: None"
+check "clipboard to pbpaste" "pbpaste gives Ok(\"wisp-out\")"
+check "clipboard from pbcopy" "clipboard holds Some(\"from-pbcopy\")"
+check "waker" "woke with no event"
+check "maximized" "maximized: true"
+check "command-q asks to close" "close requested"
+exit $fail

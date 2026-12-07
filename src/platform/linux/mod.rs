@@ -1,6 +1,7 @@
 //! Linux backends: Wayland first, X11 as fallback.
 
 pub(crate) mod cursor;
+pub mod dbus;
 pub(crate) mod keys;
 pub(crate) mod sys;
 pub mod wayland;

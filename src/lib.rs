@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod color;
+#[cfg(target_os = "linux")]
+pub mod desktop;
 pub mod event;
 pub mod geom;
 pub mod image;
@@ -15,6 +17,9 @@ pub use geom::{IRect, Insets, Point, Radii, Rect, Size};
 
 pub use app::{App, Ctx, Headless, Proxy, WindowId, run};
 pub use platform::WindowOptions;
+/// Low-level D-Bus client for desktop services wisp does not wrap yet.
+#[cfg(target_os = "linux")]
+pub use platform::linux::dbus;
 
 /// Everything an app usually needs: `use wisp::prelude::*;`
 pub mod prelude {
@@ -29,3 +34,8 @@ pub mod prelude {
     pub use crate::ui::{Element, Length, Theme};
     pub use crate::{children, col, row, stack};
 }
+
+/// Compiles the README's examples as doctests so they stay correct.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

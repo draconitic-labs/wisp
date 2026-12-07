@@ -1,0 +1,1362 @@
+//! Wayland backend. Speaks the wire protocol over the compositor socket
+//! directly: no libwayland, no generated bindings. Pixels go through
+//! shared-memory buffers (`wl_shm`) that the renderer draws into in place.
+//!
+//! Protocols used: core (`wl_compositor`, `wl_shm`, `wl_seat`, `wl_output`,
+//! `wl_data_device_manager`), `xdg_wm_base`, and when offered
+//! `zxdg_decoration_manager_v1`, `wp_fractional_scale_manager_v1` with
+//! `wp_viewporter`, and `wp_cursor_shape_manager_v1`.
+
+use super::cursor;
+use super::keys::{self, Keymap, ModState};
+use super::sys::{self, Mmap, POLLIN, POLLOUT, PollFd};
+use crate::event::{Cursor, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
+use crate::geom::{IRect, Point, Size};
+use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
+use crate::render::merge_rects;
+use crate::render::raster::Target;
+use crate::ui::{ResizeEdge, WindowRequest};
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------- wire ---
+
+enum Arg<'a> {
+    U(u32),
+    I(i32),
+    S(&'a str),
+    Fd(BorrowedFd<'a>),
+}
+
+struct Conn {
+    sock: UnixStream,
+    inbuf: Vec<u8>,
+    in_fds: VecDeque<OwnedFd>,
+    out: Vec<u8>,
+    out_fds: Vec<OwnedFd>,
+}
+
+fn err(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
+}
+
+impl Conn {
+    fn connect() -> io::Result<Conn> {
+        let sock = if let Some(fd) = std::env::var("WAYLAND_SOCKET").ok().and_then(|s| s.parse::<i32>().ok()) {
+            // SAFETY: WAYLAND_SOCKET hands us an already-connected socket fd
+            // that nothing else in this process uses.
+            unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+        } else {
+            let display = std::env::var("WAYLAND_DISPLAY").map_err(|_| err("WAYLAND_DISPLAY not set"))?;
+            let path = if display.starts_with('/') {
+                std::path::PathBuf::from(display)
+            } else {
+                let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| err("XDG_RUNTIME_DIR not set"))?;
+                std::path::PathBuf::from(dir).join(display)
+            };
+            UnixStream::connect(path)?
+        };
+        Ok(Conn { sock, inbuf: Vec::with_capacity(8192), in_fds: VecDeque::new(), out: Vec::with_capacity(4096), out_fds: Vec::new() })
+    }
+
+    fn send(&mut self, obj: u32, op: u16, args: &[Arg]) {
+        let start = self.out.len();
+        self.out.extend_from_slice(&obj.to_ne_bytes());
+        self.out.extend_from_slice(&[0; 4]);
+        for a in args {
+            match a {
+                Arg::U(v) => self.out.extend_from_slice(&v.to_ne_bytes()),
+                Arg::I(v) => self.out.extend_from_slice(&v.to_ne_bytes()),
+                Arg::S(s) => {
+                    let len = s.len() as u32 + 1;
+                    self.out.extend_from_slice(&len.to_ne_bytes());
+                    self.out.extend_from_slice(s.as_bytes());
+                    let pad = (4 - (len as usize % 4)) % 4;
+                    self.out.extend(std::iter::repeat_n(0u8, 1 + pad));
+                }
+                Arg::Fd(fd) => {
+                    if let Ok(o) = fd.try_clone_to_owned() {
+                        self.out_fds.push(o);
+                    }
+                }
+            }
+        }
+        let size = (self.out.len() - start) as u32;
+        self.out[start + 4..start + 8].copy_from_slice(&((size << 16) | op as u32).to_ne_bytes());
+        // Keep the batch bounded; the kernel accepts ~28 fds per message.
+        if self.out.len() > 32 * 1024 || self.out_fds.len() > 20 {
+            let _ = self.flush();
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut sent = 0;
+        while sent < self.out.len() {
+            let fds: Vec<i32> = self.out_fds.iter().map(|f| f.as_raw_fd()).collect();
+            match sys::send_with_fds(self.sock.as_raw_fd(), &self.out[sent..], &fds) {
+                Ok(n) => {
+                    sent += n;
+                    self.out_fds.clear();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut p = [PollFd { fd: self.sock.as_raw_fd(), events: POLLOUT, revents: 0 }];
+                    sys::poll_fds(&mut p, 1000)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.out.clear();
+        Ok(())
+    }
+
+    /// Read what is available. Err on disconnect.
+    fn read(&mut self) -> io::Result<()> {
+        let mut buf = [0u8; 16384];
+        let mut fds = Vec::new();
+        loop {
+            match sys::recv_with_fds(self.sock.as_raw_fd(), &mut buf, &mut fds) {
+                Ok(0) => return Err(err("the Wayland compositor closed the connection")),
+                Ok(n) => {
+                    self.inbuf.extend_from_slice(&buf[..n]);
+                    self.in_fds.extend(fds.drain(..));
+                    if n < buf.len() {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Pop one complete message: (object, opcode, payload).
+    fn next(&mut self, payload: &mut Vec<u8>) -> Option<(u32, u16)> {
+        if self.inbuf.len() < 8 {
+            return None;
+        }
+        let obj = u32::from_ne_bytes(self.inbuf[0..4].try_into().ok()?);
+        let w = u32::from_ne_bytes(self.inbuf[4..8].try_into().ok()?);
+        let (size, op) = ((w >> 16) as usize, (w & 0xffff) as u16);
+        if size < 8 {
+            // Corrupt stream; drop it so we do not spin.
+            self.inbuf.clear();
+            return None;
+        }
+        if self.inbuf.len() < size {
+            return None;
+        }
+        payload.clear();
+        payload.extend_from_slice(&self.inbuf[8..size]);
+        self.inbuf.drain(..size);
+        Some((obj, op))
+    }
+}
+
+/// Reads event arguments; short payloads read as zero rather than panic.
+struct Rd<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl Rd<'_> {
+    fn u(&mut self) -> u32 {
+        let v = self.b.get(self.p..self.p + 4).map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0);
+        self.p += 4;
+        v
+    }
+    fn i(&mut self) -> i32 {
+        self.u() as i32
+    }
+    fn f(&mut self) -> f32 {
+        self.i() as f32 / 256.0
+    }
+    fn arr(&mut self) -> &[u8] {
+        let len = self.u() as usize;
+        let start = self.p.min(self.b.len());
+        let end = (start + len).min(self.b.len());
+        self.p += len.div_ceil(4) * 4;
+        &self.b[start..end]
+    }
+    fn s(&mut self) -> String {
+        let a = self.arr();
+        let a = a.strip_suffix(&[0]).unwrap_or(a);
+        String::from_utf8_lossy(a).into_owned()
+    }
+}
+
+// ------------------------------------------------------------- objects ---
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Obj {
+    Display,
+    Registry,
+    Sync,
+    Frame(Handle),
+    Global,
+    Seat,
+    Pointer,
+    Keyboard,
+    Output,
+    WmBase,
+    Surface(Handle),
+    XdgSurface(Handle),
+    Toplevel(Handle),
+    Decoration(Handle),
+    FracScale(Handle),
+    Buffer(Handle, usize),
+    DataDevice,
+    DataSource,
+    DataOffer,
+    /// Objects with no events we care about (pools, regions, viewports, cursor buffers).
+    Quiet,
+    /// Destroyed; events still in flight are ignored.
+    Dead,
+}
+
+#[derive(Default)]
+struct Globals {
+    /// (id, bound version)
+    compositor: Option<(u32, u32)>,
+    shm: Option<u32>,
+    wm_base: Option<u32>,
+    seat: Option<(u32, u32)>,
+    data_manager: Option<u32>,
+    decoration: Option<u32>,
+    fractional: Option<u32>,
+    viewporter: Option<u32>,
+    cursor_shape: Option<u32>,
+}
+
+struct Slot {
+    _file: File,
+    map: Mmap,
+    buffer: u32,
+    w: i32,
+    h: i32,
+    busy: bool,
+    /// Regions changed since this buffer was last drawn; None = all of it.
+    stale: Option<Vec<IRect>>,
+}
+
+struct Win {
+    surface: u32,
+    xdg_surface: u32,
+    toplevel: u32,
+    decoration: Option<u32>,
+    frac: Option<u32>,
+    viewport: Option<u32>,
+    size: Size,
+    csd: bool,
+    configured: bool,
+    maximized: bool,
+    min_size: Option<Size>,
+    pending: Option<(i32, i32, bool)>,
+    outputs: Vec<u32>,
+    preferred_scale: Option<i32>,
+    frac_scale: Option<f32>,
+    applied_scale: f32,
+    buffer_scale_sent: i32,
+    dest_sent: (i32, i32),
+    opaque_sent: (i32, i32),
+    frame_pending: bool,
+    slots: Vec<Slot>,
+    cursor: Cursor,
+}
+
+impl Win {
+    fn int_scale(&self, outputs: &HashMap<u32, i32>) -> i32 {
+        if let Some(s) = self.preferred_scale {
+            return s.max(1);
+        }
+        self.outputs.iter().filter_map(|o| outputs.get(o)).copied().max().unwrap_or(1).max(1)
+    }
+    fn fractional(&self) -> Option<f32> {
+        self.viewport.and(self.frac_scale)
+    }
+    fn scale(&self, outputs: &HashMap<u32, i32>) -> f32 {
+        self.fractional().unwrap_or_else(|| self.int_scale(outputs) as f32)
+    }
+    fn buffer_size(&self, outputs: &HashMap<u32, i32>) -> (i32, i32) {
+        let s = self.scale(outputs);
+        (((self.size.w * s).round() as i32).max(1), ((self.size.h * s).round() as i32).max(1))
+    }
+}
+
+struct Repeat {
+    code: u32,
+    next: Instant,
+}
+
+struct CursorBuf {
+    _file: File,
+    buffer: u32,
+    size: (i32, i32),
+    hot: (i32, i32),
+    scale: i32,
+}
+
+pub struct Wayland {
+    conn: Conn,
+    objects: HashMap<u32, Obj>,
+    next_id: u32,
+    free_ids: Vec<u32>,
+    registry: u32,
+    g: Globals,
+    output_scale: HashMap<u32, i32>,
+    output_pending: HashMap<u32, i32>,
+    wins: HashMap<Handle, Win>,
+    next_handle: Handle,
+    events: Vec<PlatformEvent>,
+    sync_done: bool,
+    payload: Vec<u8>,
+    wake_r: OwnedFd,
+    wake_w: Arc<File>,
+    // Input.
+    pointer: Option<u32>,
+    keyboard: Option<u32>,
+    shape_device: Option<u32>,
+    pointer_focus: Option<Handle>,
+    pointer_pos: Point,
+    enter_serial: u32,
+    last_serial: u32,
+    kb_focus: Option<Handle>,
+    keymap: Option<Keymap>,
+    mods: ModState,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    repeat: Option<Repeat>,
+    wheel: (f32, f32),
+    wheel_steps: (f32, f32),
+    // Clipboard.
+    data_device: Option<u32>,
+    selection_offer: Option<u32>,
+    offer_mimes: HashMap<u32, Vec<String>>,
+    own_source: Option<u32>,
+    own_text: Arc<str>,
+    // Cursors for compositors without cursor-shape-v1.
+    cursor_surface: Option<u32>,
+    cursor_cache: HashMap<(Cursor, i32), Option<CursorBuf>>,
+}
+
+/// Plain-text clipboard types, most preferred first.
+const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+/// Logical pixels scrolled per wheel notch.
+const WHEEL_STEP: f32 = 48.0;
+const ARGB8888: u32 = 0;
+
+fn cursor_shape(c: Cursor) -> u32 {
+    match c {
+        Cursor::Default => 1,
+        Cursor::Pointer => 4,
+        Cursor::Text => 9,
+        Cursor::Grab => 16,
+        Cursor::Grabbing => 17,
+        Cursor::Crosshair => 8,
+        Cursor::NotAllowed => 15,
+        Cursor::Move => 13,
+        Cursor::ResizeEW => 26,
+        Cursor::ResizeNS => 27,
+        Cursor::ResizeNWSE => 29,
+        Cursor::ResizeNESW => 28,
+        Cursor::Wait => 6,
+    }
+}
+
+fn resize_edge(e: ResizeEdge) -> u32 {
+    match e {
+        ResizeEdge::Top => 1,
+        ResizeEdge::Bottom => 2,
+        ResizeEdge::Left => 4,
+        ResizeEdge::TopLeft => 5,
+        ResizeEdge::BottomLeft => 6,
+        ResizeEdge::Right => 8,
+        ResizeEdge::TopRight => 9,
+        ResizeEdge::BottomRight => 10,
+    }
+}
+
+fn is_modifier(k: &Key) -> bool {
+    matches!(k, Key::Shift | Key::Control | Key::Alt | Key::Logo | Key::CapsLock)
+}
+
+impl Wayland {
+    pub fn connect() -> io::Result<Wayland> {
+        let conn = Conn::connect()?;
+        let (wake_r, wake_w) = sys::pipe()?;
+        sys::set_nonblocking(&wake_r, true)?;
+        sys::set_nonblocking(&wake_w, true)?;
+        let mut wl = Wayland {
+            conn,
+            objects: HashMap::from([(1, Obj::Display)]),
+            next_id: 2,
+            free_ids: Vec::new(),
+            registry: 0,
+            g: Globals::default(),
+            output_scale: HashMap::new(),
+            output_pending: HashMap::new(),
+            wins: HashMap::new(),
+            next_handle: 1,
+            events: Vec::new(),
+            sync_done: false,
+            payload: Vec::new(),
+            wake_r,
+            wake_w: Arc::new(File::from(wake_w)),
+            pointer: None,
+            keyboard: None,
+            shape_device: None,
+            pointer_focus: None,
+            pointer_pos: Point::default(),
+            enter_serial: 0,
+            last_serial: 0,
+            kb_focus: None,
+            keymap: None,
+            mods: ModState::default(),
+            repeat_rate: 25,
+            repeat_delay: 600,
+            repeat: None,
+            wheel: (0.0, 0.0),
+            wheel_steps: (0.0, 0.0),
+            data_device: None,
+            selection_offer: None,
+            offer_mimes: HashMap::new(),
+            own_source: None,
+            own_text: Arc::from(""),
+            cursor_surface: None,
+            cursor_cache: HashMap::new(),
+        };
+        wl.registry = wl.new_id(Obj::Registry);
+        let r = wl.registry;
+        wl.conn.send(1, 1, &[Arg::U(r)]);
+        wl.roundtrip()?; // globals
+        if wl.g.compositor.is_none() || wl.g.shm.is_none() || wl.g.wm_base.is_none() {
+            return Err(err("compositor lacks wl_compositor, wl_shm or xdg_wm_base"));
+        }
+        if let (Some(m), Some((seat, _))) = (wl.g.data_manager, wl.g.seat) {
+            let dd = wl.new_id(Obj::DataDevice);
+            wl.conn.send(m, 1, &[Arg::U(dd), Arg::U(seat)]);
+            wl.data_device = Some(dd);
+        }
+        wl.roundtrip()?; // seat capabilities, output scales, keymap
+        Ok(wl)
+    }
+
+    fn new_id(&mut self, o: Obj) -> u32 {
+        let id = self.free_ids.pop().unwrap_or_else(|| {
+            self.next_id += 1;
+            self.next_id - 1
+        });
+        self.objects.insert(id, o);
+        id
+    }
+
+    /// Send a destructor request and stop routing the object's events.
+    fn destroy(&mut self, id: u32, op: u16) {
+        self.conn.send(id, op, &[]);
+        if id >= 0xff00_0000 {
+            // Server-created ids get no delete_id.
+            self.objects.remove(&id);
+        } else if let Some(o) = self.objects.get_mut(&id) {
+            *o = Obj::Dead;
+        }
+    }
+
+    fn compositor(&self) -> (u32, u32) {
+        self.g.compositor.unwrap_or((0, 0))
+    }
+
+    fn roundtrip(&mut self) -> io::Result<()> {
+        let cb = self.new_id(Obj::Sync);
+        self.conn.send(1, 0, &[Arg::U(cb)]);
+        self.conn.flush()?;
+        self.sync_done = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.sync_done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(err("the Wayland compositor did not answer"));
+            }
+            let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }];
+            sys::poll_fds(&mut p, left.as_millis() as i32)?;
+            self.conn.read()?;
+            self.dispatch()?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> io::Result<()> {
+        let mut payload = std::mem::take(&mut self.payload);
+        let mut result = Ok(());
+        while let Some((obj, op)) = self.conn.next(&mut payload) {
+            if let Some(k) = self.objects.get(&obj).copied() {
+                if let Err(e) = self.event(obj, k, op, &payload) {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.payload = payload;
+        result
+    }
+
+    fn bind(&mut self, name: u32, iface: &str, version: u32, kind: Obj) -> u32 {
+        let id = self.new_id(kind);
+        let r = self.registry;
+        self.conn.send(r, 0, &[Arg::U(name), Arg::S(iface), Arg::U(version), Arg::U(id)]);
+        id
+    }
+
+    fn win_by_surface(&self, s: u32) -> Option<Handle> {
+        match self.objects.get(&s) {
+            Some(Obj::Surface(h)) => Some(*h),
+            _ => None,
+        }
+    }
+
+    fn event(&mut self, id: u32, kind: Obj, op: u16, payload: &[u8]) -> io::Result<()> {
+        let mut r = Rd { b: payload, p: 0 };
+        match (kind, op) {
+            (Obj::Display, 0) => {
+                let (obj, code, msg) = (r.u(), r.u(), r.s());
+                let what = self.objects.get(&obj).copied();
+                return Err(err(format!("Wayland protocol error on object {obj} ({what:?}), code {code}: {msg}")));
+            }
+            (Obj::Display, 1) => {
+                let gone = r.u();
+                if self.objects.remove(&gone).is_some() && gone < 0xff00_0000 {
+                    self.free_ids.push(gone);
+                }
+            }
+            (Obj::Registry, 0) => {
+                let (name, iface, ver) = (r.u(), r.s(), r.u());
+                self.global(name, &iface, ver);
+            }
+            (Obj::Sync, 0) => self.sync_done = true,
+            (Obj::Frame(h), 0) => {
+                if let Some(w) = self.wins.get_mut(&h) {
+                    w.frame_pending = false;
+                    self.events.push(PlatformEvent::Frame(h));
+                }
+            }
+            (Obj::WmBase, 0) => {
+                let serial = r.u();
+                self.conn.send(id, 3, &[Arg::U(serial)]);
+            }
+            (Obj::Output, 3) => {
+                let s = r.i();
+                self.output_pending.insert(id, s);
+            }
+            (Obj::Output, 2) => {
+                if let Some(s) = self.output_pending.remove(&id) {
+                    self.output_scale.insert(id, s);
+                    let hs: Vec<Handle> = self.wins.iter().filter(|(_, w)| w.outputs.contains(&id)).map(|(h, _)| *h).collect();
+                    for h in hs {
+                        self.rescale(h);
+                    }
+                }
+            }
+            (Obj::Seat, 0) => self.seat_caps(id, r.u()),
+            (Obj::Surface(h), 0 | 1) => {
+                let out = r.u();
+                if let Some(w) = self.wins.get_mut(&h) {
+                    w.outputs.retain(|o| *o != out);
+                    if op == 0 {
+                        w.outputs.push(out);
+                    }
+                }
+                self.rescale(h);
+            }
+            (Obj::Surface(h), 2) => {
+                let s = r.i();
+                if let Some(w) = self.wins.get_mut(&h) {
+                    w.preferred_scale = Some(s);
+                }
+                self.rescale(h);
+            }
+            (Obj::FracScale(h), 0) => {
+                let s = r.u() as f32 / 120.0;
+                if let Some(w) = self.wins.get_mut(&h) {
+                    w.frac_scale = Some(s);
+                }
+                self.rescale(h);
+            }
+            (Obj::Toplevel(h), 0) => {
+                let (w, hgt) = (r.i(), r.i());
+                let states = r.arr();
+                let maximized = states.chunks_exact(4).any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == 1);
+                if let Some(win) = self.wins.get_mut(&h) {
+                    win.pending = Some((w, hgt, maximized));
+                }
+            }
+            (Obj::Toplevel(h), 1) => self.events.push(PlatformEvent::CloseRequested(h)),
+            (Obj::XdgSurface(h), 0) => {
+                let serial = r.u();
+                self.conn.send(id, 4, &[Arg::U(serial)]);
+                self.configure(h);
+            }
+            (Obj::Decoration(h), 0) => {
+                let mode = r.u();
+                if let Some(w) = self.wins.get_mut(&h) {
+                    w.csd = mode == 1;
+                }
+            }
+            (Obj::Buffer(h, i), 0) => {
+                if let Some(s) = self.wins.get_mut(&h).and_then(|w| w.slots.get_mut(i)) {
+                    if s.buffer == id {
+                        s.busy = false;
+                    }
+                }
+            }
+            (Obj::Pointer, _) => self.pointer_event(op, &mut r),
+            (Obj::Keyboard, _) => self.keyboard_event(op, &mut r),
+            (Obj::DataDevice, 0) => {
+                let offer = r.u();
+                self.objects.insert(offer, Obj::DataOffer);
+                self.offer_mimes.insert(offer, Vec::new());
+            }
+            (Obj::DataDevice, 1) => {
+                // Drag-and-drop enter: drops are not accepted, release the offer.
+                let (_serial, _surface, _x, _y, offer) = (r.u(), r.u(), r.u(), r.u(), r.u());
+                if offer != 0 && Some(offer) != self.selection_offer {
+                    self.offer_mimes.remove(&offer);
+                    self.destroy(offer, 2);
+                }
+            }
+            (Obj::DataDevice, 5) => {
+                let offer = r.u();
+                if let Some(old) = self.selection_offer.take() {
+                    if old != offer {
+                        self.offer_mimes.remove(&old);
+                        self.destroy(old, 2);
+                    }
+                }
+                self.selection_offer = (offer != 0).then_some(offer);
+            }
+            (Obj::DataOffer, 0) => {
+                let mime = r.s();
+                if let Some(v) = self.offer_mimes.get_mut(&id) {
+                    v.push(mime);
+                }
+            }
+            (Obj::DataSource, 1) => {
+                let _mime = r.s();
+                if let Some(fd) = self.conn.in_fds.pop_front() {
+                    // Write on a thread so a slow reader cannot stall the UI.
+                    let text = self.own_text.clone();
+                    std::thread::spawn(move || {
+                        let _ = sys::set_nonblocking(&fd, false);
+                        let _ = File::from(fd).write_all(text.as_bytes());
+                    });
+                }
+            }
+            (Obj::DataSource, 2) => {
+                if self.own_source == Some(id) {
+                    self.own_source = None;
+                }
+                self.destroy(id, 1);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn global(&mut self, name: u32, iface: &str, ver: u32) {
+        match iface {
+            "wl_compositor" if self.g.compositor.is_none() => {
+                let v = ver.min(6);
+                self.g.compositor = Some((self.bind(name, iface, v, Obj::Global), v));
+            }
+            "wl_shm" if self.g.shm.is_none() => self.g.shm = Some(self.bind(name, iface, 1, Obj::Global)),
+            "xdg_wm_base" if self.g.wm_base.is_none() => self.g.wm_base = Some(self.bind(name, iface, ver.min(6), Obj::WmBase)),
+            "wl_seat" if self.g.seat.is_none() => {
+                let v = ver.min(8);
+                self.g.seat = Some((self.bind(name, iface, v, Obj::Seat), v));
+            }
+            "wl_output" => {
+                self.bind(name, iface, ver.min(3), Obj::Output);
+            }
+            "wl_data_device_manager" if self.g.data_manager.is_none() => {
+                self.g.data_manager = Some(self.bind(name, iface, ver.min(3), Obj::Global));
+            }
+            "zxdg_decoration_manager_v1" => self.g.decoration = Some(self.bind(name, iface, 1, Obj::Global)),
+            "wp_fractional_scale_manager_v1" => self.g.fractional = Some(self.bind(name, iface, 1, Obj::Global)),
+            "wp_viewporter" => self.g.viewporter = Some(self.bind(name, iface, 1, Obj::Global)),
+            "wp_cursor_shape_manager_v1" => self.g.cursor_shape = Some(self.bind(name, iface, 1, Obj::Global)),
+            _ => {}
+        }
+    }
+
+    fn seat_version(&self) -> u32 {
+        self.g.seat.map(|s| s.1).unwrap_or(1)
+    }
+
+    fn seat_caps(&mut self, seat: u32, caps: u32) {
+        let v = self.seat_version();
+        if caps & 1 != 0 && self.pointer.is_none() {
+            let p = self.new_id(Obj::Pointer);
+            self.conn.send(seat, 0, &[Arg::U(p)]);
+            self.pointer = Some(p);
+            if let Some(m) = self.g.cursor_shape {
+                let d = self.new_id(Obj::Quiet);
+                self.conn.send(m, 1, &[Arg::U(d), Arg::U(p)]);
+                self.shape_device = Some(d);
+            }
+        } else if caps & 1 == 0 {
+            if let Some(d) = self.shape_device.take() {
+                self.destroy(d, 0);
+            }
+            if let Some(p) = self.pointer.take() {
+                if v >= 3 {
+                    self.destroy(p, 1);
+                }
+            }
+        }
+        if caps & 2 != 0 && self.keyboard.is_none() {
+            let k = self.new_id(Obj::Keyboard);
+            self.conn.send(seat, 1, &[Arg::U(k)]);
+            self.keyboard = Some(k);
+        } else if caps & 2 == 0 {
+            self.repeat = None;
+            if let Some(k) = self.keyboard.take() {
+                if v >= 3 {
+                    self.destroy(k, 0);
+                }
+            }
+        }
+    }
+
+    /// Apply an acknowledged configure.
+    fn configure(&mut self, h: Handle) {
+        let Some(w) = self.wins.get_mut(&h) else { return };
+        let (cw, ch, maximized) = w.pending.take().unwrap_or((0, 0, w.maximized));
+        let mut size = if cw > 0 && ch > 0 { Size::new(cw as f32, ch as f32) } else { w.size };
+        if let Some(m) = w.min_size {
+            size = Size::new(size.w.max(m.w), size.h.max(m.h));
+        }
+        let scale = w.scale(&self.output_scale);
+        let changed = !w.configured || size != w.size || maximized != w.maximized || scale != w.applied_scale;
+        w.size = size;
+        w.maximized = maximized;
+        w.configured = true;
+        w.applied_scale = scale;
+        if changed {
+            self.events.push(PlatformEvent::Configure { window: h, size, scale, maximized });
+        }
+    }
+
+    fn rescale(&mut self, h: Handle) {
+        let Some(w) = self.wins.get_mut(&h) else { return };
+        let scale = w.scale(&self.output_scale);
+        if w.configured && scale != w.applied_scale {
+            w.applied_scale = scale;
+            self.events.push(PlatformEvent::Configure { window: h, size: w.size, scale, maximized: w.maximized });
+            if self.pointer_focus == Some(h) {
+                self.apply_cursor(h);
+            }
+        }
+    }
+
+    fn emit_pointer(&mut self, kind: PointerKind) {
+        if let Some(h) = self.pointer_focus {
+            let pe = PointerEvent { kind, pos: self.pointer_pos, mods: self.mods.modifiers(), clicks: 1 };
+            self.events.push(PlatformEvent::Pointer(h, pe));
+        }
+    }
+
+    fn flush_wheel(&mut self) {
+        let (dx, dy) = if self.wheel_steps != (0.0, 0.0) {
+            (self.wheel_steps.0 * WHEEL_STEP, self.wheel_steps.1 * WHEEL_STEP)
+        } else {
+            self.wheel
+        };
+        self.wheel = (0.0, 0.0);
+        self.wheel_steps = (0.0, 0.0);
+        if dx != 0.0 || dy != 0.0 {
+            self.emit_pointer(PointerKind::Wheel { dx, dy });
+        }
+    }
+
+    fn pointer_event(&mut self, op: u16, r: &mut Rd) {
+        match op {
+            0 => {
+                let (serial, surface, x, y) = (r.u(), r.u(), r.f(), r.f());
+                self.enter_serial = serial;
+                self.pointer_focus = self.win_by_surface(surface);
+                self.pointer_pos = Point::new(x, y);
+                if let Some(h) = self.pointer_focus {
+                    self.apply_cursor(h);
+                    self.emit_pointer(PointerKind::Move);
+                }
+            }
+            1 => {
+                self.emit_pointer(PointerKind::Leave);
+                self.pointer_focus = None;
+            }
+            2 => {
+                let (_time, x, y) = (r.u(), r.f(), r.f());
+                self.pointer_pos = Point::new(x, y);
+                self.emit_pointer(PointerKind::Move);
+            }
+            3 => {
+                let (serial, _time, button, state) = (r.u(), r.u(), r.u(), r.u());
+                self.last_serial = serial;
+                let b = match button {
+                    0x110 => MouseButton::Left,
+                    0x111 => MouseButton::Right,
+                    0x112 => MouseButton::Middle,
+                    0x113 | 0x116 => MouseButton::Back,
+                    0x114 | 0x115 => MouseButton::Forward,
+                    _ => return,
+                };
+                self.emit_pointer(if state == 1 { PointerKind::Down(b) } else { PointerKind::Up(b) });
+            }
+            4 => {
+                let (_time, axis, v) = (r.u(), r.u(), r.f());
+                if axis == 0 {
+                    self.wheel.1 += v;
+                } else {
+                    self.wheel.0 += v;
+                }
+                if self.seat_version() < 5 {
+                    self.flush_wheel();
+                }
+            }
+            5 => self.flush_wheel(),
+            8 | 9 => {
+                let (axis, v) = (r.u(), r.i());
+                let steps = if op == 9 { v as f32 / 120.0 } else { v as f32 };
+                if axis == 0 {
+                    self.wheel_steps.1 += steps;
+                } else {
+                    self.wheel_steps.0 += steps;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_event(&self, key: u32, repeat: bool) -> KeyEvent {
+        let sym = self.keymap.as_ref().and_then(|k| k.keysym(key + 8, &self.mods)).or_else(|| keys::us_fallback(key, self.mods.shift ^ self.mods.caps));
+        let k = sym.map(keys::keysym_to_key).unwrap_or(Key::Unknown(key));
+        let text = if self.mods.ctrl || self.mods.alt || self.mods.logo {
+            None
+        } else {
+            sym.and_then(keys::keysym_to_char).filter(|c| !c.is_control()).map(String::from)
+        };
+        KeyEvent { key: k, text, mods: self.mods.modifiers(), repeat }
+    }
+
+    fn keyboard_event(&mut self, op: u16, r: &mut Rd) {
+        match op {
+            0 => {
+                let (format, size) = (r.u(), r.u() as usize);
+                let Some(fd) = self.conn.in_fds.pop_front() else { return };
+                if format != 1 {
+                    return;
+                }
+                if let Ok(m) = Mmap::read_only(&fd, size) {
+                    let b = m.bytes();
+                    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                    self.keymap = Some(Keymap::parse(&String::from_utf8_lossy(&b[..end])));
+                }
+            }
+            1 => {
+                let (serial, surface) = (r.u(), r.u());
+                self.last_serial = serial;
+                self.kb_focus = self.win_by_surface(surface);
+                if let Some(h) = self.kb_focus {
+                    self.events.push(PlatformEvent::Focus(h, true));
+                }
+            }
+            2 => {
+                if let Some(h) = self.kb_focus.take() {
+                    self.events.push(PlatformEvent::Focus(h, false));
+                }
+                self.repeat = None;
+            }
+            3 => {
+                let (serial, _time, key, state) = (r.u(), r.u(), r.u(), r.u());
+                self.last_serial = serial;
+                if state == 0 {
+                    if self.repeat.as_ref().is_some_and(|rp| rp.code == key) {
+                        self.repeat = None;
+                    }
+                    return;
+                }
+                let ev = self.key_event(key, state == 2);
+                let repeats = !is_modifier(&ev.key);
+                if let Some(h) = self.kb_focus {
+                    self.events.push(PlatformEvent::Key(h, ev));
+                }
+                if state == 1 && repeats && self.repeat_rate > 0 {
+                    let next = Instant::now() + Duration::from_millis(self.repeat_delay.max(0) as u64);
+                    self.repeat = Some(Repeat { code: key, next });
+                }
+            }
+            4 => {
+                let (_serial, dep, lat, lock, group) = (r.u(), r.u(), r.u(), r.u(), r.u());
+                self.mods = match &self.keymap {
+                    Some(k) => k.mod_state(dep, lat, lock, group),
+                    None => Keymap::default().mod_state(dep, lat, lock, group),
+                };
+            }
+            5 => {
+                self.repeat_rate = r.i();
+                self.repeat_delay = r.i();
+            }
+            _ => {}
+        }
+    }
+
+    fn fire_repeat(&mut self) {
+        let Some(rp) = &self.repeat else { return };
+        let now = Instant::now();
+        if now < rp.next {
+            return;
+        }
+        let code = rp.code;
+        let interval = Duration::from_secs_f64(1.0 / self.repeat_rate.max(1) as f64);
+        if let Some(h) = self.kb_focus {
+            let ev = self.key_event(code, true);
+            self.events.push(PlatformEvent::Key(h, ev));
+        }
+        if let Some(rp) = &mut self.repeat {
+            rp.next += interval;
+            if rp.next < now {
+                rp.next = now + interval;
+            }
+        }
+    }
+
+    /// A shared-memory buffer with `pixels` copied in (cursors).
+    fn shm_buffer(&mut self, w: i32, h: i32, kind: Obj) -> io::Result<(File, Mmap, u32)> {
+        let len = (w as usize) * (h as usize) * 4;
+        let file = sys::memfd("wisp-buffer")?;
+        file.set_len(len as u64)?;
+        let map = Mmap::shared(&file, len)?;
+        let shm = self.g.shm.unwrap_or(0);
+        let pool = self.new_id(Obj::Quiet);
+        self.conn.send(shm, 0, &[Arg::U(pool), Arg::Fd(file.as_fd()), Arg::I(len as i32)]);
+        let buffer = self.new_id(kind);
+        self.conn.send(pool, 0, &[Arg::U(buffer), Arg::I(0), Arg::I(w), Arg::I(h), Arg::I(w * 4), Arg::U(ARGB8888)]);
+        // The buffer keeps the memory alive; the pool is no longer needed.
+        self.destroy(pool, 1);
+        Ok((file, map, buffer))
+    }
+
+    fn make_cursor(&mut self, kind: Cursor, scale: i32) -> Option<CursorBuf> {
+        let (_, base) = cursor::theme_and_size();
+        let img = cursor::load(kind, base * scale as u32)?;
+        let (w, h) = (img.width as i32, img.height as i32);
+        // Buffer size must be a multiple of the buffer scale.
+        let s = if w % scale == 0 && h % scale == 0 { scale } else { 1 };
+        let (file, mut map, buffer) = self.shm_buffer(w, h, Obj::Quiet).ok()?;
+        map.pixels_mut()[..img.pixels.len()].copy_from_slice(&img.pixels);
+        Some(CursorBuf { _file: file, buffer, size: (w, h), hot: (img.hot_x as i32, img.hot_y as i32), scale: s })
+    }
+
+    fn apply_cursor(&mut self, h: Handle) {
+        let (Some(p), Some(w)) = (self.pointer, self.wins.get(&h)) else { return };
+        let kind = w.cursor;
+        if let Some(d) = self.shape_device {
+            self.conn.send(d, 1, &[Arg::U(self.enter_serial), Arg::U(cursor_shape(kind))]);
+            return;
+        }
+        let scale = w.scale(&self.output_scale).ceil().max(1.0) as i32;
+        if !self.cursor_cache.contains_key(&(kind, scale)) {
+            let c = self.make_cursor(kind, scale);
+            self.cursor_cache.insert((kind, scale), c);
+        }
+        let Some(Some(c)) = self.cursor_cache.get(&(kind, scale)) else { return };
+        let (buffer, size, hot, cs) = (c.buffer, c.size, c.hot, c.scale);
+        let (comp, cver) = self.compositor();
+        let surf = match self.cursor_surface {
+            Some(s) => s,
+            None => {
+                let s = self.new_id(Obj::Quiet);
+                self.conn.send(comp, 0, &[Arg::U(s)]);
+                self.cursor_surface = Some(s);
+                s
+            }
+        };
+        if cver >= 3 {
+            self.conn.send(surf, 8, &[Arg::I(cs)]);
+        }
+        self.conn.send(surf, 1, &[Arg::U(buffer), Arg::I(0), Arg::I(0)]);
+        self.conn.send(surf, 2, &[Arg::I(0), Arg::I(0), Arg::I(size.0), Arg::I(size.1)]);
+        self.conn.send(surf, 6, &[]);
+        self.conn.send(p, 0, &[Arg::U(self.enter_serial), Arg::U(surf), Arg::I(hot.0 / cs), Arg::I(hot.1 / cs)]);
+    }
+
+    /// Index of a free buffer of the right size, creating one if needed.
+    fn pick_slot(&mut self, h: Handle, bw: i32, bh: i32) -> Option<usize> {
+        let w = self.wins.get(&h)?;
+        if let Some(i) = w.slots.iter().position(|s| !s.busy && s.w == bw && s.h == bh) {
+            return Some(i);
+        }
+        let reuse = w.slots.iter().position(|s| !s.busy);
+        if reuse.is_none() && w.slots.len() >= 3 {
+            return None;
+        }
+        let i = reuse.unwrap_or(w.slots.len());
+        let (file, map, buffer) = match self.shm_buffer(bw, bh, Obj::Buffer(h, i)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("wisp: cannot allocate a {bw}x{bh} buffer: {e}");
+                return None;
+            }
+        };
+        let slot = Slot { _file: file, map, buffer, w: bw, h: bh, busy: false, stale: None };
+        let old = {
+            let w = self.wins.get_mut(&h)?;
+            if i < w.slots.len() { Some(std::mem::replace(&mut w.slots[i], slot).buffer) } else {
+                w.slots.push(slot);
+                None
+            }
+        };
+        if let Some(b) = old {
+            self.destroy(b, 0);
+        }
+        Some(i)
+    }
+
+    /// Bring buffer scale, viewport and opaque region in line with the size.
+    fn sync_surface_state(&mut self, h: Handle) {
+        let (comp, cver) = self.compositor();
+        let outputs = &self.output_scale;
+        let Some(w) = self.wins.get_mut(&h) else { return };
+        let logical = (w.size.w.round() as i32, w.size.h.round() as i32);
+        let (want_scale, dest) = match (w.fractional(), w.viewport) {
+            (Some(_), Some(vp)) => (1, Some(vp)),
+            _ => (w.int_scale(outputs), None),
+        };
+        let mut msgs: Vec<(u32, u16, Vec<i32>)> = Vec::new();
+        if want_scale != w.buffer_scale_sent && cver >= 3 {
+            msgs.push((w.surface, 8, vec![want_scale]));
+            w.buffer_scale_sent = want_scale;
+        }
+        match dest {
+            Some(vp) if w.dest_sent != logical => {
+                msgs.push((vp, 2, vec![logical.0, logical.1]));
+                w.dest_sent = logical;
+            }
+            None if w.dest_sent != (-1, -1) && w.viewport.is_some() => {
+                // Back to integer scaling: unset the destination.
+                msgs.push((w.viewport.unwrap_or(0), 2, vec![-1, -1]));
+                w.dest_sent = (-1, -1);
+            }
+            _ => {}
+        }
+        let opaque = !w.csd && w.opaque_sent != logical;
+        if opaque {
+            w.opaque_sent = logical;
+        }
+        let surface = w.surface;
+        for (obj, op, args) in msgs {
+            let a: Vec<Arg> = args.into_iter().map(Arg::I).collect();
+            self.conn.send(obj, op, &a);
+        }
+        if opaque {
+            let region = self.new_id(Obj::Quiet);
+            self.conn.send(comp, 1, &[Arg::U(region)]);
+            self.conn.send(region, 1, &[Arg::I(0), Arg::I(0), Arg::I(logical.0), Arg::I(logical.1)]);
+            self.conn.send(surface, 4, &[Arg::U(region)]);
+            self.destroy(region, 0);
+        }
+    }
+
+    fn release_capture(&mut self, h: Handle) {
+        // The compositor takes over the pointer for interactive moves and
+        // resizes and the button release never reaches us.
+        let pe = PointerEvent { kind: PointerKind::Up(MouseButton::Left), pos: self.pointer_pos, mods: self.mods.modifiers(), clicks: 1 };
+        self.events.push(PlatformEvent::Pointer(h, pe));
+    }
+}
+
+impl Backend for Wayland {
+    fn create_window(&mut self, opts: &WindowOptions) -> io::Result<Handle> {
+        let h = self.next_handle;
+        self.next_handle += 1;
+        let (comp, _) = self.compositor();
+        let wm = self.g.wm_base.unwrap_or(0);
+        let surface = self.new_id(Obj::Surface(h));
+        self.conn.send(comp, 0, &[Arg::U(surface)]);
+        let xdg_surface = self.new_id(Obj::XdgSurface(h));
+        self.conn.send(wm, 2, &[Arg::U(xdg_surface), Arg::U(surface)]);
+        let toplevel = self.new_id(Obj::Toplevel(h));
+        self.conn.send(xdg_surface, 1, &[Arg::U(toplevel)]);
+        self.conn.send(toplevel, 2, &[Arg::S(&opts.title)]);
+        self.conn.send(toplevel, 3, &[Arg::S(&opts.app_id)]);
+        let size = Size::new(opts.size.w.round().max(1.0), opts.size.h.round().max(1.0));
+        if !opts.resizable {
+            for op in [7, 8] {
+                self.conn.send(toplevel, op, &[Arg::I(size.w as i32), Arg::I(size.h as i32)]);
+            }
+        } else if let Some(m) = opts.min_size {
+            self.conn.send(toplevel, 8, &[Arg::I(m.w as i32), Arg::I(m.h as i32)]);
+        }
+        if opts.maximized {
+            self.conn.send(toplevel, 9, &[]);
+        }
+        // `WISP_CSD=1` draws wisp's own title bar even where the compositor
+        // offers server-side decorations (identical look on every desktop).
+        let force_csd = std::env::var_os("WISP_CSD").is_some_and(|v| v != "0");
+        let decoration = self.g.decoration.map(|m| {
+            let d = self.new_id(Obj::Decoration(h));
+            self.conn.send(m, 1, &[Arg::U(d), Arg::U(toplevel)]);
+            let mode = if opts.decorations && !force_csd { 2 } else { 1 };
+            self.conn.send(d, 1, &[Arg::U(mode)]);
+            d
+        });
+        let (frac, viewport) = match (self.g.fractional, self.g.viewporter) {
+            (Some(fm), Some(vp)) => {
+                let f = self.new_id(Obj::FracScale(h));
+                self.conn.send(fm, 1, &[Arg::U(f), Arg::U(surface)]);
+                let v = self.new_id(Obj::Quiet);
+                self.conn.send(vp, 1, &[Arg::U(v), Arg::U(surface)]);
+                (Some(f), Some(v))
+            }
+            _ => (None, None),
+        };
+        self.wins.insert(
+            h,
+            Win {
+                surface,
+                xdg_surface,
+                toplevel,
+                decoration,
+                frac,
+                viewport,
+                size,
+                csd: decoration.is_none(),
+                configured: false,
+                maximized: false,
+                min_size: if opts.resizable { opts.min_size } else { Some(size) },
+                pending: None,
+                outputs: Vec::new(),
+                preferred_scale: None,
+                frac_scale: None,
+                applied_scale: 1.0,
+                buffer_scale_sent: 1,
+                dest_sent: (-1, -1),
+                opaque_sent: (0, 0),
+                frame_pending: false,
+                slots: Vec::new(),
+                cursor: Cursor::Default,
+            },
+        );
+        self.conn.send(surface, 6, &[]);
+        // Wait for the first configure, which also settles the decoration
+        // mode. Compositors may send it after answering a sync, so wait for
+        // the configure itself.
+        self.roundtrip()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.wins.get(&h).is_some_and(|w| w.configured) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(err("the Wayland compositor never configured the window"));
+            }
+            let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }];
+            sys::poll_fds(&mut p, left.as_millis() as i32)?;
+            self.conn.read()?;
+            self.dispatch()?;
+        }
+        Ok(h)
+    }
+
+    fn destroy_window(&mut self, h: Handle) {
+        let Some(w) = self.wins.remove(&h) else { return };
+        for s in &w.slots {
+            self.destroy(s.buffer, 0);
+        }
+        for id in [w.viewport, w.frac, w.decoration].into_iter().flatten() {
+            self.destroy(id, 0);
+        }
+        self.destroy(w.toplevel, 0);
+        self.destroy(w.xdg_surface, 0);
+        self.destroy(w.surface, 0);
+        if self.pointer_focus == Some(h) {
+            self.pointer_focus = None;
+        }
+        if self.kb_focus == Some(h) {
+            self.kb_focus = None;
+            self.repeat = None;
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn set_title(&mut self, h: Handle, title: &str) {
+        if let Some(t) = self.wins.get(&h).map(|w| w.toplevel) {
+            self.conn.send(t, 2, &[Arg::S(title)]);
+        }
+    }
+
+    fn set_cursor(&mut self, h: Handle, cursor: Cursor) {
+        if let Some(w) = self.wins.get_mut(&h) {
+            w.cursor = cursor;
+        }
+        if self.pointer_focus == Some(h) {
+            self.apply_cursor(h);
+        }
+    }
+
+    fn window_request(&mut self, h: Handle, r: WindowRequest) {
+        let Some(w) = self.wins.get(&h) else { return };
+        let (t, maximized) = (w.toplevel, w.maximized);
+        let seat = self.g.seat.map(|s| s.0).unwrap_or(0);
+        match r {
+            WindowRequest::StartMove => {
+                self.conn.send(t, 5, &[Arg::U(seat), Arg::U(self.last_serial)]);
+                self.release_capture(h);
+            }
+            WindowRequest::StartResize(e) => {
+                self.conn.send(t, 6, &[Arg::U(seat), Arg::U(self.last_serial), Arg::U(resize_edge(e))]);
+                self.release_capture(h);
+            }
+            WindowRequest::Minimize => self.conn.send(t, 13, &[]),
+            WindowRequest::ToggleMaximize => self.conn.send(t, if maximized { 10 } else { 9 }, &[]),
+            WindowRequest::Close => self.events.push(PlatformEvent::CloseRequested(h)),
+        }
+    }
+
+    fn needs_client_decorations(&self, h: Handle) -> bool {
+        self.wins.get(&h).is_some_and(|w| w.csd)
+    }
+
+    fn can_present(&self, h: Handle) -> bool {
+        self.wins.get(&h).is_some_and(|w| w.configured && !w.frame_pending && (w.slots.len() < 3 || w.slots.iter().any(|s| !s.busy)))
+    }
+
+    fn present(&mut self, h: Handle, damage: Option<&[IRect]>, draw: &mut dyn FnMut(&mut Target, &[IRect])) {
+        let Some((bw, bh)) = self.wins.get(&h).map(|w| w.buffer_size(&self.output_scale)) else { return };
+        let Some(i) = self.pick_slot(h, bw, bh) else { return };
+        self.sync_surface_state(h);
+        let (_, cver) = self.compositor();
+        let Some(w) = self.wins.get_mut(&h) else { return };
+        // Every buffer accumulates the damage; the one drawn now repaints
+        // everything that changed since it was last shown.
+        for s in w.slots.iter_mut() {
+            match (&mut s.stale, damage) {
+                (Some(v), Some(d)) => v.extend_from_slice(d),
+                (st @ Some(_), None) => *st = None,
+                (None, _) => {}
+            }
+        }
+        let full = IRect::new(0, 0, bw, bh);
+        let slot = &mut w.slots[i];
+        let rects: Vec<IRect> = match slot.stale.take() {
+            None => vec![full],
+            Some(v) => merge_rects(v, 8).into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect(),
+        };
+        slot.stale = Some(Vec::new());
+        if rects.is_empty() {
+            return;
+        }
+        {
+            let px = slot.map.pixels_mut();
+            let n = (bw as usize) * (bh as usize);
+            let mut t = Target::new(&mut px[..n], bw, bh, bw as usize);
+            draw(&mut t, &rects);
+        }
+        slot.busy = true;
+        let (surface, buffer, scale) = (w.surface, slot.buffer, w.applied_scale);
+        w.frame_pending = true;
+        self.conn.send(surface, 1, &[Arg::U(buffer), Arg::I(0), Arg::I(0)]);
+        for r in &rects {
+            if cver >= 4 {
+                self.conn.send(surface, 9, &[Arg::I(r.x), Arg::I(r.y), Arg::I(r.w), Arg::I(r.h)]);
+            } else {
+                let l = r.to_rect().scale(1.0 / scale).round_out();
+                self.conn.send(surface, 2, &[Arg::I(l.x), Arg::I(l.y), Arg::I(l.w), Arg::I(l.h)]);
+            }
+        }
+        let cb = self.new_id(Obj::Frame(h));
+        self.conn.send(surface, 3, &[Arg::U(cb)]);
+        self.conn.send(surface, 6, &[]);
+    }
+
+    fn request_frame(&mut self, h: Handle) {
+        let Some(w) = self.wins.get(&h) else { return };
+        if w.frame_pending || !w.configured {
+            return;
+        }
+        let surface = w.surface;
+        let cb = self.new_id(Obj::Frame(h));
+        self.conn.send(surface, 3, &[Arg::U(cb)]);
+        self.conn.send(surface, 6, &[]);
+        if let Some(w) = self.wins.get_mut(&h) {
+            w.frame_pending = true;
+        }
+    }
+
+    fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
+        self.conn.flush()?;
+        if self.events.is_empty() {
+            let now = Instant::now();
+            let mut deadline = timeout.map(|t| now + t);
+            if let Some(rp) = &self.repeat {
+                deadline = Some(deadline.map_or(rp.next, |d| d.min(rp.next)));
+            }
+            let ms = match deadline {
+                None => -1,
+                Some(d) => d.saturating_duration_since(now).as_millis().div_ceil(1).min(i32::MAX as u128) as i32,
+            };
+            let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }, PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 }];
+            sys::poll_fds(&mut p, ms)?;
+            if p[0].revents != 0 {
+                self.conn.read()?;
+            }
+            if p[1].revents != 0 {
+                let mut buf = [0u8; 64];
+                while matches!(io::Read::read(&mut File::from(self.wake_r.try_clone()?), &mut buf), Ok(n) if n == buf.len()) {}
+            }
+        }
+        self.dispatch()?;
+        self.fire_repeat();
+        out.append(&mut self.events);
+        Ok(())
+    }
+
+    fn waker(&self) -> Waker {
+        let w = self.wake_w.clone();
+        Arc::new(move || {
+            let _ = (&*w).write(&[1]);
+        })
+    }
+
+    fn clipboard_set(&mut self, text: String) {
+        let (Some(m), Some(dd)) = (self.g.data_manager, self.data_device) else { return };
+        if let Some(old) = self.own_source.take() {
+            self.destroy(old, 1);
+        }
+        let src = self.new_id(Obj::DataSource);
+        self.conn.send(m, 0, &[Arg::U(src)]);
+        for mime in TEXT_MIMES {
+            self.conn.send(src, 0, &[Arg::S(mime)]);
+        }
+        self.conn.send(dd, 1, &[Arg::U(src), Arg::U(self.last_serial)]);
+        self.own_source = Some(src);
+        self.own_text = Arc::from(text);
+        let _ = self.conn.flush();
+    }
+
+    fn clipboard_get(&mut self) -> Option<String> {
+        if self.own_source.is_some() {
+            return Some(self.own_text.to_string());
+        }
+        let offer = self.selection_offer?;
+        let mimes = self.offer_mimes.get(&offer)?;
+        let mime = *TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))?;
+        let (r, w) = sys::pipe().ok()?;
+        self.conn.send(offer, 1, &[Arg::S(mime), Arg::Fd(w.as_fd())]);
+        self.conn.flush().ok()?;
+        drop(w);
+        let data = sys::read_all_timeout(&r, Duration::from_secs(2), 64 << 20).ok()?;
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+}

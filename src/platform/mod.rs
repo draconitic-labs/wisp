@@ -1,0 +1,119 @@
+//! The narrow interface between the runtime and an operating system's
+//! windowing system. Each backend speaks its protocol directly (Wayland and
+//! X11 wire protocols over Unix sockets), with no C windowing libraries.
+
+pub mod headless;
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+use crate::event::{Cursor, KeyEvent, PointerEvent};
+use crate::geom::{IRect, Size};
+use crate::render::raster::Target;
+use crate::ui::WindowRequest;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Backend-assigned window handle.
+pub type Handle = u64;
+
+/// Options for opening a window.
+#[derive(Clone, Debug)]
+pub struct WindowOptions {
+    pub title: String,
+    /// Initial inner size in logical pixels.
+    pub size: Size,
+    pub min_size: Option<Size>,
+    pub resizable: bool,
+    /// Draw a title bar and border. With `false` the app draws its own
+    /// (see `DragArea` and `WindowControls`).
+    pub decorations: bool,
+    /// Desktop-file / WM_CLASS identity.
+    pub app_id: String,
+    pub maximized: bool,
+}
+
+impl WindowOptions {
+    pub fn new(title: impl Into<String>) -> Self {
+        WindowOptions { title: title.into(), size: Size::new(800.0, 600.0), min_size: None, resizable: true, decorations: true, app_id: "wisp-app".into(), maximized: false }
+    }
+    pub fn size(mut self, w: f32, h: f32) -> Self {
+        self.size = Size::new(w, h);
+        self
+    }
+    pub fn min_size(mut self, w: f32, h: f32) -> Self {
+        self.min_size = Some(Size::new(w, h));
+        self
+    }
+    pub fn resizable(mut self, r: bool) -> Self {
+        self.resizable = r;
+        self
+    }
+    pub fn decorations(mut self, d: bool) -> Self {
+        self.decorations = d;
+        self
+    }
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        self.app_id = id.into();
+        self
+    }
+    pub fn maximized(mut self, m: bool) -> Self {
+        self.maximized = m;
+        self
+    }
+}
+
+/// Events a backend reports.
+#[derive(Clone, Debug)]
+pub enum PlatformEvent {
+    /// New size (logical), scale factor and state. Content must be redrawn.
+    Configure { window: Handle, size: Size, scale: f32, maximized: bool },
+    /// The user asked to close the window.
+    CloseRequested(Handle),
+    /// The compositor is ready for another frame.
+    Frame(Handle),
+    /// The window's pixels were lost and must be repainted entirely.
+    Expose(Handle),
+    Pointer(Handle, PointerEvent),
+    Key(Handle, KeyEvent),
+    /// Keyboard focus entered or left the window.
+    Focus(Handle, bool),
+}
+
+/// Wakes the event loop from another thread.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// What every windowing backend provides.
+pub trait Backend {
+    fn create_window(&mut self, opts: &WindowOptions) -> std::io::Result<Handle>;
+    fn destroy_window(&mut self, w: Handle);
+    fn set_title(&mut self, w: Handle, title: &str);
+    fn set_cursor(&mut self, w: Handle, cursor: Cursor);
+    fn window_request(&mut self, w: Handle, r: WindowRequest);
+    /// Whether this window has to draw its own title bar and border.
+    fn needs_client_decorations(&self, w: Handle) -> bool;
+    /// False while the compositor still owns the last frame (throttling).
+    fn can_present(&self, w: Handle) -> bool;
+    /// Draw and show a frame. `damage == None` means the whole window.
+    /// The backend may enlarge the damage (e.g. for buffer age) and calls
+    /// `draw` with the target and the final regions to repaint.
+    fn present(&mut self, w: Handle, damage: Option<&[IRect]>, draw: &mut dyn FnMut(&mut Target, &[IRect]));
+    /// Ask for a `Frame` event when it is time to draw the next frame.
+    fn request_frame(&mut self, w: Handle);
+    /// Block until events arrive, the timeout passes, or the waker fires.
+    fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> std::io::Result<()>;
+    fn waker(&self) -> Waker;
+    fn clipboard_set(&mut self, text: String);
+    fn clipboard_get(&mut self) -> Option<String>;
+}
+
+/// Pick the best backend for this session.
+pub fn default_backend() -> std::io::Result<Box<dyn Backend>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "wisp: no native backend for this OS yet"))
+    }
+}

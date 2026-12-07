@@ -1,0 +1,674 @@
+//! The application runtime: the [`App`] trait, the [`Ctx`] handed to
+//! `update`, and the event loop.
+//!
+//! One thread owns the UI. The loop sleeps in the backend until input, a
+//! timer, or a message from another thread arrives; nothing runs while the
+//! app is idle (no polling, no periodic ticks).
+
+use crate::event::{Cursor, KeyEvent, PointerEvent, PointerKind};
+use crate::geom::{IRect, Point, Size};
+use crate::platform::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
+use crate::render::Renderer;
+use crate::text::Fonts;
+use crate::ui::widgets::chrome::{Frame, edge_cursor, frame_edge, title_bar};
+use crate::ui::{Clipboard, Damage, Element, Env, Theme, UiTree, WidgetId, WindowRequest};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Identifies one of the app's windows. The first window is [`WindowId::MAIN`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WindowId(pub u32);
+
+impl WindowId {
+    pub const MAIN: WindowId = WindowId(0);
+}
+
+/// An application: state, an update function and a view function.
+pub trait App: Sized + 'static {
+    /// What widgets, timers and background tasks send to `update`.
+    type Message: Send + 'static;
+
+    /// Change state in response to a message.
+    fn update(&mut self, msg: Self::Message, cx: &mut Ctx<Self::Message>);
+
+    /// Describe the UI of `window` for the current state.
+    fn view(&self, window: WindowId) -> Element<Self::Message>;
+
+    /// Called once before the first frame.
+    fn init(&mut self, _cx: &mut Ctx<Self::Message>) {}
+
+    fn theme(&self) -> Theme {
+        Theme::light()
+    }
+
+    /// Key presses no widget handled (application shortcuts).
+    fn on_key(&mut self, _key: &KeyEvent, _window: WindowId) -> Option<Self::Message> {
+        None
+    }
+
+    /// The user asked to close `window`. Return false to keep it open.
+    fn close_requested(&mut self, _window: WindowId, _cx: &mut Ctx<Self::Message>) -> bool {
+        true
+    }
+}
+
+/// Sends messages to the app from any thread.
+pub struct Proxy<M> {
+    queue: Arc<Mutex<VecDeque<M>>>,
+    waker: Waker,
+}
+
+impl<M> Clone for Proxy<M> {
+    fn clone(&self) -> Self {
+        Proxy { queue: self.queue.clone(), waker: self.waker.clone() }
+    }
+}
+
+impl<M: Send> Proxy<M> {
+    pub fn send(&self, m: M) {
+        // A poisoned lock means another sender panicked mid-push; the queue
+        // itself is still valid, so keep delivering.
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(m);
+        (self.waker)();
+    }
+}
+
+enum Command<M> {
+    Quit,
+    Open(WindowId, WindowOptions),
+    Close(WindowId),
+    Title(WindowId, String),
+    After(Duration, M),
+    Clipboard(String),
+}
+
+/// Handed to [`App::update`] and [`App::init`] to cause effects.
+pub struct Ctx<'a, M> {
+    commands: &'a mut Vec<Command<M>>,
+    next_window: &'a mut u32,
+    proxy: &'a Proxy<M>,
+}
+
+impl<M: Send + 'static> Ctx<'_, M> {
+    /// Exit the event loop after this update.
+    pub fn quit(&mut self) {
+        self.commands.push(Command::Quit);
+    }
+    /// Open another window; `App::view` is called with the returned id.
+    pub fn open_window(&mut self, opts: WindowOptions) -> WindowId {
+        let id = WindowId(*self.next_window);
+        *self.next_window += 1;
+        self.commands.push(Command::Open(id, opts));
+        id
+    }
+    pub fn close_window(&mut self, id: WindowId) {
+        self.commands.push(Command::Close(id));
+    }
+    pub fn set_title(&mut self, id: WindowId, title: impl Into<String>) {
+        self.commands.push(Command::Title(id, title.into()));
+    }
+    /// Deliver `msg` after `delay`.
+    pub fn after(&mut self, delay: Duration, msg: M) {
+        self.commands.push(Command::After(delay, msg));
+    }
+    /// Run `f` on a background thread and deliver its result as a message.
+    pub fn spawn(&mut self, f: impl FnOnce() -> M + Send + 'static) {
+        let p = self.proxy.clone();
+        std::thread::spawn(move || p.send(f()));
+    }
+    /// A handle for sending messages from other threads.
+    pub fn proxy(&self) -> Proxy<M> {
+        self.proxy.clone()
+    }
+    pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        self.commands.push(Command::Clipboard(text.into()));
+    }
+}
+
+struct Win<M> {
+    id: WindowId,
+    handle: Handle,
+    tree: UiTree<M>,
+    title: String,
+    /// The app asked for decorations; `csd` says whether wisp draws them.
+    decorations: bool,
+    csd: bool,
+    maximized: bool,
+    configured: bool,
+    needs_rebuild: bool,
+    anim: bool,
+    full_redraw: bool,
+    cursor: Cursor,
+}
+
+struct BackendClipboard<'a>(&'a mut dyn Backend);
+
+impl Clipboard for BackendClipboard<'_> {
+    fn get(&mut self) -> Option<String> {
+        self.0.clipboard_get()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TimerKey(WindowId, WidgetId, u64);
+
+/// Everything except the backend: shared by the live loop and [`Headless`].
+pub(crate) struct Core<A: App> {
+    pub app: A,
+    pub fonts: Fonts,
+    renderer: Renderer,
+    theme: Theme,
+    wins: Vec<Win<A::Message>>,
+    commands: Vec<Command<A::Message>>,
+    next_window: u32,
+    proxy: Proxy<A::Message>,
+    quit: bool,
+    app_timers: Vec<(Instant, A::Message)>,
+    widget_timers: HashMap<TimerKey, Instant>,
+}
+
+impl<A: App> Core<A> {
+    fn new(app: A, fonts: Fonts, waker: Waker) -> Self {
+        let theme = app.theme();
+        Core {
+            app,
+            fonts,
+            renderer: Renderer::default(),
+            theme,
+            wins: Vec::new(),
+            commands: Vec::new(),
+            next_window: 1,
+            proxy: Proxy { queue: Arc::new(Mutex::new(VecDeque::new())), waker },
+            quit: false,
+            app_timers: Vec::new(),
+            widget_timers: HashMap::new(),
+        }
+    }
+
+    fn init(&mut self, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
+        self.open_window(WindowId::MAIN, opts, backend)?;
+        let mut cmds = std::mem::take(&mut self.commands);
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        self.app.init(&mut cx);
+        self.commands = cmds;
+        self.process_commands(backend);
+        Ok(())
+    }
+
+    fn open_window(&mut self, id: WindowId, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
+        let handle = backend.create_window(&opts)?;
+        let csd = opts.decorations && backend.needs_client_decorations(handle);
+        let mut tree = UiTree::new();
+        tree.resize(opts.size, 1.0);
+        self.wins.push(Win {
+            id,
+            handle,
+            tree,
+            title: opts.title.clone(),
+            decorations: opts.decorations,
+            csd,
+            maximized: false,
+            configured: false,
+            needs_rebuild: true,
+            anim: false,
+            full_redraw: true,
+            cursor: Cursor::Default,
+        });
+        Ok(())
+    }
+
+    fn win_by_handle(&mut self, h: Handle) -> Option<usize> {
+        self.wins.iter().position(|w| w.handle == h)
+    }
+
+    fn update_app(&mut self, msgs: Vec<A::Message>) {
+        if msgs.is_empty() {
+            return;
+        }
+        let mut cmds = std::mem::take(&mut self.commands);
+        for m in msgs {
+            let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+            self.app.update(m, &mut cx);
+        }
+        self.commands = cmds;
+        let theme = self.app.theme();
+        let theme_changed = theme != self.theme;
+        self.theme = theme;
+        for w in &mut self.wins {
+            w.needs_rebuild = true;
+            if theme_changed {
+                w.full_redraw = true;
+            }
+        }
+    }
+
+    fn process_commands(&mut self, backend: &mut dyn Backend) {
+        while !self.commands.is_empty() {
+            for c in std::mem::take(&mut self.commands) {
+                match c {
+                    Command::Quit => self.quit = true,
+                    Command::Open(id, opts) => {
+                        if let Err(e) = self.open_window(id, opts, backend) {
+                            eprintln!("wisp: could not open window: {e}");
+                        }
+                    }
+                    Command::Close(id) => self.close_window(id, backend),
+                    Command::Title(id, t) => {
+                        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+                            backend.set_title(w.handle, &t);
+                            w.title = t;
+                            w.needs_rebuild |= w.csd;
+                        }
+                    }
+                    Command::After(d, m) => self.app_timers.push((Instant::now() + d, m)),
+                    Command::Clipboard(t) => backend.clipboard_set(t),
+                }
+            }
+        }
+    }
+
+    fn close_window(&mut self, id: WindowId, backend: &mut dyn Backend) {
+        if let Some(i) = self.wins.iter().position(|w| w.id == id) {
+            let w = self.wins.remove(i);
+            backend.destroy_window(w.handle);
+            self.widget_timers.retain(|k, _| k.0 != id);
+        }
+    }
+
+    fn rebuild(&mut self, i: usize) {
+        let w = &mut self.wins[i];
+        let mut root = self.app.view(w.id);
+        if w.csd {
+            root = Element::new(Frame::new(
+                crate::ui::widgets::column(vec![title_bar(&w.title, w.maximized), root.fill()]).into(),
+                w.maximized,
+            ));
+        }
+        w.tree.set_root(root);
+        w.needs_rebuild = false;
+    }
+
+    /// Rebuild, lay out, paint and present every window that needs it.
+    fn update_windows(&mut self, backend: &mut dyn Backend) {
+        for i in 0..self.wins.len() {
+            // Compositors may switch decoration mode after mapping.
+            let w = &mut self.wins[i];
+            let csd = w.decorations && backend.needs_client_decorations(w.handle);
+            if csd != w.csd {
+                w.csd = csd;
+                w.needs_rebuild = true;
+                w.full_redraw = true;
+            }
+            if self.wins[i].needs_rebuild {
+                self.rebuild(i);
+            }
+            let w = &mut self.wins[i];
+            if !w.configured {
+                continue;
+            }
+            let t0 = Instant::now();
+            if w.tree.needs_layout {
+                w.tree.layout(&mut self.fonts, &self.theme);
+            }
+            if !(w.tree.needs_paint || w.full_redraw) || !backend.can_present(w.handle) {
+                continue;
+            }
+            if w.full_redraw {
+                w.tree.invalidate();
+            }
+            let t1 = Instant::now();
+            let damage = w.tree.paint(&self.theme);
+            let t2 = Instant::now();
+            let anim = std::mem::take(&mut w.tree.requests.anim_frame);
+            for (d, id, token) in std::mem::take(&mut w.tree.requests.timers) {
+                self.widget_timers.insert(TimerKey(w.id, id, token), Instant::now() + d);
+            }
+            let rects: Option<Vec<IRect>> = match damage {
+                Damage::Full => None,
+                Damage::Partial(v) => Some(v),
+            };
+            let skip = matches!(&rects, Some(v) if v.is_empty());
+            if !skip {
+                let list = w.tree.display_list();
+                let renderer = &mut self.renderer;
+                let fonts = &self.fonts;
+                // Client-side frames have rounded, transparent corners.
+                let bg = if w.csd { crate::color::Color::TRANSPARENT } else { self.theme.background };
+                let mut drawn = 0i64;
+                backend.present(w.handle, rects.as_deref(), &mut |target, regions| {
+                    drawn = regions.iter().map(|r| r.area()).sum();
+                    renderer.render(list, target, regions, fonts, bg);
+                });
+                if stats_enabled() {
+                    let t3 = Instant::now();
+                    eprintln!(
+                        "wisp: frame layout {:>6.2}ms  paint {:>6.2}ms  render+present {:>6.2}ms  items {:>4}  pixels {}",
+                        (t1 - t0).as_secs_f64() * 1e3,
+                        (t2 - t1).as_secs_f64() * 1e3,
+                        (t3 - t2).as_secs_f64() * 1e3,
+                        list.items.len(),
+                        drawn
+                    );
+                }
+            }
+            w.full_redraw = false;
+            w.anim = anim;
+            if anim {
+                backend.request_frame(w.handle);
+            }
+        }
+    }
+
+    fn route_messages(&mut self, i: usize, backend: &mut dyn Backend) {
+        let w = &mut self.wins[i];
+        if let Some(t) = w.tree.requests.clipboard_set.take() {
+            backend.clipboard_set(t);
+        }
+        let reqs = std::mem::take(&mut w.tree.requests.window);
+        let (id, handle) = (w.id, w.handle);
+        for r in reqs {
+            if r == WindowRequest::Close {
+                self.request_close(id, backend);
+            } else {
+                backend.window_request(handle, r);
+            }
+        }
+    }
+
+    fn request_close(&mut self, id: WindowId, backend: &mut dyn Backend) {
+        let mut cmds = std::mem::take(&mut self.commands);
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let close = self.app.close_requested(id, &mut cx);
+        self.commands = cmds;
+        if close {
+            self.close_window(id, backend);
+        }
+        for w in &mut self.wins {
+            w.needs_rebuild = true;
+        }
+    }
+
+    fn handle_event(&mut self, ev: PlatformEvent, backend: &mut dyn Backend) {
+        match ev {
+            PlatformEvent::Configure { window, size, scale, maximized } => {
+                let Some(i) = self.win_by_handle(window) else { return };
+                let w = &mut self.wins[i];
+                if w.maximized != maximized && w.csd {
+                    w.needs_rebuild = true;
+                }
+                w.maximized = maximized;
+                w.configured = true;
+                w.tree.resize(size, scale);
+                w.full_redraw = true;
+            }
+            PlatformEvent::CloseRequested(h) => {
+                if let Some(i) = self.win_by_handle(h) {
+                    let id = self.wins[i].id;
+                    self.request_close(id, backend);
+                }
+            }
+            PlatformEvent::Frame(h) => {
+                if let Some(i) = self.win_by_handle(h) {
+                    if self.wins[i].anim {
+                        self.wins[i].tree.needs_paint = true;
+                    }
+                }
+            }
+            PlatformEvent::Expose(h) => {
+                if let Some(i) = self.win_by_handle(h) {
+                    self.wins[i].full_redraw = true;
+                }
+            }
+            PlatformEvent::Focus(h, focused) => {
+                if let Some(i) = self.win_by_handle(h) {
+                    let t = &mut self.wins[i].tree;
+                    t.window_focused = focused;
+                    t.needs_paint = true;
+                }
+            }
+            PlatformEvent::Pointer(h, pe) => self.pointer(h, pe, backend),
+            PlatformEvent::Key(h, ke) => {
+                let Some(i) = self.win_by_handle(h) else { return };
+                let (msgs, handled) = {
+                    let w = &mut self.wins[i];
+                    let mut clip = BackendClipboard(backend);
+                    let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                    w.tree.key(ke.clone(), &mut env)
+                };
+                let id = self.wins[i].id;
+                self.route_messages(i, backend);
+                let mut msgs = msgs;
+                if !handled {
+                    if let Some(m) = self.app.on_key(&ke, id) {
+                        msgs.push(m);
+                    }
+                }
+                self.update_app(msgs);
+            }
+        }
+    }
+
+    fn pointer(&mut self, h: Handle, pe: PointerEvent, backend: &mut dyn Backend) {
+        let Some(i) = self.win_by_handle(h) else { return };
+        let msgs = {
+            let w = &mut self.wins[i];
+            let mut clip = BackendClipboard(backend);
+            let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+            w.tree.pointer(pe, &mut env)
+        };
+        self.route_messages(i, backend);
+        self.update_app(msgs);
+        // The window may have closed in response.
+        let Some(i) = self.win_by_handle(h) else { return };
+        let w = &mut self.wins[i];
+        let mut cursor = w.tree.cursor();
+        if w.csd && pe.kind != PointerKind::Leave {
+            if let Some(e) = frame_edge(pe.pos, w.tree.size, w.maximized) {
+                cursor = edge_cursor(e);
+            }
+        }
+        if cursor != w.cursor {
+            w.cursor = cursor;
+            backend.set_cursor(w.handle, cursor);
+        }
+    }
+
+    fn drain_proxy(&mut self) {
+        let msgs: Vec<A::Message> = self.proxy.queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        self.update_app(msgs);
+    }
+
+    fn fire_timers(&mut self, backend: &mut dyn Backend) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < self.app_timers.len() {
+            if self.app_timers[i].0 <= now {
+                due.push(self.app_timers.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        self.update_app(due);
+        let fired: Vec<TimerKey> = self.widget_timers.iter().filter(|(_, t)| **t <= now).map(|(k, _)| *k).collect();
+        for k in fired {
+            self.widget_timers.remove(&k);
+            let Some(i) = self.wins.iter().position(|w| w.id == k.0) else { continue };
+            let msgs = {
+                let w = &mut self.wins[i];
+                let mut clip = BackendClipboard(backend);
+                let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
+                w.tree.timer(k.1, k.2, &mut env)
+            };
+            self.route_messages(i, backend);
+            self.update_app(msgs);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let a = self.app_timers.iter().map(|t| t.0).min();
+        let b = self.widget_timers.values().copied().min();
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn step(&mut self, backend: &mut dyn Backend, events: Vec<PlatformEvent>) {
+        for ev in events {
+            self.handle_event(ev, backend);
+        }
+        self.drain_proxy();
+        self.fire_timers(backend);
+        self.process_commands(backend);
+    }
+}
+
+/// `WISP_STATS=1` prints per-frame timings to stderr.
+fn stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WISP_STATS").is_some_and(|v| v != "0"))
+}
+
+/// Run an app until its last window closes or it calls [`Ctx::quit`].
+pub fn run<A: App>(app: A, opts: WindowOptions) -> std::io::Result<()> {
+    let mut backend = crate::platform::default_backend()?;
+    run_with(app, opts, backend.as_mut())
+}
+
+/// Run with a specific backend.
+pub fn run_with<A: App>(app: A, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
+    let fonts = Fonts::system();
+    if !fonts.has_fonts() {
+        eprintln!("wisp: no TrueType fonts found; text will be invisible (set WISP_FONT=/path/to/font.ttf)");
+    }
+    let mut core = Core::new(app, fonts, backend.waker());
+    core.init(opts, backend)?;
+    let mut events = Vec::new();
+    loop {
+        core.process_commands(backend);
+        if core.quit || core.wins.is_empty() {
+            return Ok(());
+        }
+        core.update_windows(backend);
+        let timeout = core.next_deadline().map(|d| d.saturating_duration_since(Instant::now()));
+        backend.wait(timeout, &mut events)?;
+        let batch = std::mem::take(&mut events);
+        core.step(backend, batch);
+    }
+}
+
+/// Drive an app without a display: render frames to pixmaps and inject
+/// input. For snapshot tests, screenshots and CI.
+pub struct Headless<A: App> {
+    core: Core<A>,
+    backend: crate::platform::headless::HeadlessBackend,
+}
+
+impl<A: App> Headless<A> {
+    pub fn new(app: A, opts: WindowOptions, scale: f32) -> Self {
+        let mut backend = crate::platform::headless::HeadlessBackend::new(scale);
+        let mut core = Core::new(app, Fonts::system(), Arc::new(|| {}));
+        core.init(opts, &mut backend).expect("headless window creation cannot fail");
+        let mut h = Headless { core, backend };
+        h.settle();
+        h
+    }
+
+    /// Process pending events, messages and timers that are due, then render.
+    pub fn settle(&mut self) {
+        for _ in 0..8 {
+            let mut events = Vec::new();
+            let _ = Backend::wait(&mut self.backend, None, &mut events);
+            self.core.step(&mut self.backend, events);
+            self.core.update_windows(&mut self.backend);
+            if self.backend.pending.is_empty() && self.core.proxy.queue.lock().map(|q| q.is_empty()).unwrap_or(true) {
+                break;
+            }
+        }
+    }
+
+    fn handle(&self, w: WindowId) -> Option<Handle> {
+        self.core.wins.iter().find(|x| x.id == w).map(|x| x.handle)
+    }
+
+    /// The last rendered frame of a window.
+    pub fn pixmap(&self, w: WindowId) -> Option<&crate::render::Pixmap> {
+        self.handle(w).and_then(|h| self.backend.windows.get(&h)).map(|x| &x.pixmap)
+    }
+
+    /// Damage rectangles of the last present (device pixels).
+    pub fn last_damage(&self, w: WindowId) -> Vec<IRect> {
+        self.handle(w).and_then(|h| self.backend.windows.get(&h)).map(|x| x.last_damage.clone()).unwrap_or_default()
+    }
+
+    pub fn app(&self) -> &A {
+        &self.core.app
+    }
+
+    pub fn send(&mut self, m: A::Message) {
+        self.core.update_app(vec![m]);
+        self.core.process_commands(&mut self.backend);
+        self.settle();
+    }
+
+    fn inject(&mut self, w: WindowId, ev: impl FnOnce(Handle) -> PlatformEvent) {
+        if let Some(h) = self.handle(w) {
+            self.backend.pending.push(ev(h));
+            self.settle();
+        }
+    }
+
+    pub fn pointer(&mut self, w: WindowId, kind: PointerKind, pos: Point) {
+        self.inject(w, |h| PlatformEvent::Pointer(h, PointerEvent { kind, pos, mods: Default::default(), clicks: 1 }));
+    }
+
+    /// Move, press and release the left button at `pos` (logical pixels).
+    pub fn click(&mut self, w: WindowId, pos: Point) {
+        use crate::event::MouseButton;
+        self.pointer(w, PointerKind::Move, pos);
+        self.pointer(w, PointerKind::Down(MouseButton::Left), pos);
+        self.pointer(w, PointerKind::Up(MouseButton::Left), pos);
+    }
+
+    pub fn key(&mut self, w: WindowId, ke: KeyEvent) {
+        self.inject(w, |h| PlatformEvent::Key(h, ke));
+    }
+
+    /// Type text into the focused widget, one key event per character.
+    pub fn type_text(&mut self, w: WindowId, s: &str) {
+        for c in s.chars() {
+            self.key(w, KeyEvent { key: crate::event::Key::Char(c), text: Some(c.to_string()), mods: Default::default(), repeat: false });
+        }
+    }
+
+    pub fn resize(&mut self, w: WindowId, size: Size) {
+        let scale = self.backend.windows.values().next().map(|x| x.scale).unwrap_or(1.0);
+        if let Some(h) = self.handle(w) {
+            if let Some(win) = self.backend.windows.get_mut(&h) {
+                win.pixmap = crate::render::Pixmap::new((size.w * scale).ceil() as i32, (size.h * scale).ceil() as i32);
+            }
+        }
+        self.inject(w, |h| PlatformEvent::Configure { window: h, size, scale, maximized: false });
+    }
+
+    pub fn clipboard(&self) -> Option<&str> {
+        self.backend.clipboard.as_deref()
+    }
+
+    /// Write a window's last frame as PNG.
+    pub fn save_png(&self, w: WindowId, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        let p = self.pixmap(w).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such window"))?;
+        std::fs::write(path, p.to_png())
+    }
+
+    /// Pixel at device coordinates as straight RGBA.
+    pub fn pixel(&self, w: WindowId, x: i32, y: i32) -> Option<crate::color::Color> {
+        let p = self.pixmap(w)?;
+        if x < 0 || y < 0 || x >= p.width || y >= p.height {
+            return None;
+        }
+        Some(crate::color::Color::from_premul(p.data[(y * p.width + x) as usize]))
+    }
+}

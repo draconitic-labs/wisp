@@ -1,0 +1,503 @@
+//! TrueType font parser: cmap, metrics, kerning and `glyf` outlines.
+//!
+//! Font files are untrusted input: every read is bounds-checked and a broken
+//! table degrades to "glyph missing" instead of panicking.
+
+use crate::render::path::Path;
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+#[derive(Debug)]
+pub enum FontError {
+    NotTrueType,
+    MissingTable(&'static str),
+    Malformed(&'static str),
+}
+
+impl std::fmt::Display for FontError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FontError::NotTrueType => write!(f, "not a TrueType font (CFF outlines are not supported)"),
+            FontError::MissingTable(t) => write!(f, "font has no '{t}' table"),
+            FontError::Malformed(t) => write!(f, "malformed '{t}' table"),
+        }
+    }
+}
+
+impl std::error::Error for FontError {}
+
+#[derive(Clone, Copy)]
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn u8(&self, o: usize) -> Option<u8> {
+        self.0.get(o).copied()
+    }
+    fn u16(&self, o: usize) -> Option<u16> {
+        let b = self.0.get(o..o + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn i16(&self, o: usize) -> Option<i16> {
+        self.u16(o).map(|v| v as i16)
+    }
+    fn u32(&self, o: usize) -> Option<u32> {
+        let b = self.0.get(o..o + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn slice(&self, o: usize, len: usize) -> Option<&'a [u8]> {
+        self.0.get(o..o.checked_add(len)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cmap {
+    Format4(usize),
+    Format12(usize),
+}
+
+/// Vertical metrics in font units.
+#[derive(Clone, Copy, Debug)]
+pub struct VMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+}
+
+/// A parsed TrueType font. Cheap to query; holds the file bytes.
+pub struct Font {
+    data: Cow<'static, [u8]>,
+    pub units_per_em: f32,
+    pub vmetrics: VMetrics,
+    num_glyphs: u16,
+    long_loca: bool,
+    loca: usize,
+    glyf: usize,
+    glyf_len: usize,
+    hmtx: usize,
+    num_hmetrics: u16,
+    cmap: Cmap,
+    kern: HashMap<u32, i16>,
+}
+
+impl std::fmt::Debug for Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Font").field("units_per_em", &self.units_per_em).field("glyphs", &self.num_glyphs).finish()
+    }
+}
+
+fn find_table(r: Reader, base: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
+    let n = r.u16(base + 4)? as usize;
+    for i in 0..n {
+        let rec = base + 12 + i * 16;
+        if r.slice(rec, 4)? == tag {
+            let off = r.u32(rec + 8)? as usize;
+            let len = r.u32(rec + 12)? as usize;
+            r.slice(off, len)?;
+            return Some((off, len));
+        }
+    }
+    None
+}
+
+impl Font {
+    /// Parse a `.ttf` file, or face `index` of a `.ttc` collection.
+    pub fn from_bytes(data: impl Into<Cow<'static, [u8]>>, index: u32) -> Result<Font, FontError> {
+        let data = data.into();
+        let font = Font::parse(&data, index)?;
+        Ok(Font { data, ..font })
+    }
+
+    fn parse(bytes: &[u8], index: u32) -> Result<Font, FontError> {
+        let r = Reader(bytes);
+        let mut base = 0usize;
+        let tag = r.slice(0, 4).ok_or(FontError::NotTrueType)?;
+        if tag == b"ttcf" {
+            let n = r.u32(8).ok_or(FontError::Malformed("ttcf"))?;
+            if index >= n {
+                return Err(FontError::Malformed("ttcf index"));
+            }
+            base = r.u32(12 + 4 * index as usize).ok_or(FontError::Malformed("ttcf"))? as usize;
+        }
+        let ver = r.u32(base).ok_or(FontError::NotTrueType)?;
+        if ver != 0x0001_0000 && ver != u32::from_be_bytes(*b"true") {
+            return Err(FontError::NotTrueType);
+        }
+        let table = |t: &'static [u8; 4], name: &'static str| find_table(r, base, t).ok_or(FontError::MissingTable(name));
+        let (head, _) = table(b"head", "head")?;
+        let (maxp, _) = table(b"maxp", "maxp")?;
+        let (hhea, _) = table(b"hhea", "hhea")?;
+        let (hmtx, _) = table(b"hmtx", "hmtx")?;
+        let (loca, _) = table(b"loca", "loca")?;
+        let (glyf, glyf_len) = table(b"glyf", "glyf")?;
+        let (cmap, _) = table(b"cmap", "cmap")?;
+        let m = |what: &'static str| FontError::Malformed(what);
+
+        let units_per_em = r.u16(head + 18).ok_or(m("head"))?.max(16) as f32;
+        let long_loca = r.i16(head + 50).ok_or(m("head"))? != 0;
+        let num_glyphs = r.u16(maxp + 4).ok_or(m("maxp"))?;
+        let mut vmetrics = VMetrics {
+            ascent: r.i16(hhea + 4).ok_or(m("hhea"))? as f32,
+            descent: r.i16(hhea + 6).ok_or(m("hhea"))? as f32,
+            line_gap: r.i16(hhea + 8).ok_or(m("hhea"))? as f32,
+        };
+        // Prefer OS/2 typographic metrics when the font says to (USE_TYPO_METRICS).
+        if let Some((os2, len)) = find_table(r, base, b"OS/2") {
+            if len >= 78 && r.u16(os2 + 62).unwrap_or(0) & (1 << 7) != 0 {
+                if let (Some(a), Some(d), Some(g)) = (r.i16(os2 + 68), r.i16(os2 + 70), r.i16(os2 + 72)) {
+                    vmetrics = VMetrics { ascent: a as f32, descent: d as f32, line_gap: g as f32 };
+                }
+            }
+        }
+        let num_hmetrics = r.u16(hhea + 34).ok_or(m("hhea"))?.max(1);
+
+        // Pick the best Unicode cmap subtable: full repertoire (format 12) first.
+        let n = r.u16(cmap + 2).ok_or(m("cmap"))? as usize;
+        let mut best: Option<(u8, Cmap)> = None;
+        for i in 0..n {
+            let rec = cmap + 4 + i * 8;
+            let (Some(pid), Some(eid), Some(off)) = (r.u16(rec), r.u16(rec + 2), r.u32(rec + 4)) else { continue };
+            let sub = cmap + off as usize;
+            let unicode = pid == 0 || (pid == 3 && (eid == 1 || eid == 10));
+            if !unicode {
+                continue;
+            }
+            let cand = match r.u16(sub) {
+                Some(4) => (1, Cmap::Format4(sub)),
+                Some(12) => (2, Cmap::Format12(sub)),
+                _ => continue,
+            };
+            if best.is_none_or(|b| cand.0 > b.0) {
+                best = Some(cand);
+            }
+        }
+        let cmap = best.ok_or(m("cmap: no Unicode subtable"))?.1;
+
+        let mut kern = HashMap::new();
+        if let Some((k, _)) = find_table(r, base, b"kern") {
+            parse_kern(r, k, &mut kern);
+        }
+
+        Ok(Font {
+            data: Cow::Borrowed(&[]),
+            units_per_em,
+            vmetrics,
+            num_glyphs,
+            long_loca,
+            loca,
+            glyf,
+            glyf_len,
+            hmtx,
+            num_hmetrics,
+            cmap,
+            kern,
+        })
+    }
+
+    fn r(&self) -> Reader<'_> {
+        Reader(&self.data)
+    }
+
+    /// Glyph for a character, or `None` if the font lacks it.
+    pub fn glyph_index(&self, c: char) -> Option<u16> {
+        let cp = c as u32;
+        let r = self.r();
+        let g = match self.cmap {
+            Cmap::Format4(sub) => {
+                if cp > 0xffff {
+                    return None;
+                }
+                let seg2 = r.u16(sub + 6)? as usize;
+                let ends = sub + 14;
+                let starts = ends + seg2 + 2;
+                let deltas = starts + seg2;
+                let ranges = deltas + seg2;
+                // Binary search the end codes.
+                let (mut lo, mut hi) = (0usize, seg2 / 2);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if (r.u16(ends + mid * 2)? as u32) < cp {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo >= seg2 / 2 {
+                    return None;
+                }
+                let i = lo * 2;
+                let start = r.u16(starts + i)? as u32;
+                if cp < start {
+                    return None;
+                }
+                let delta = r.u16(deltas + i)?;
+                let range = r.u16(ranges + i)? as usize;
+                if range == 0 {
+                    (cp as u16).wrapping_add(delta)
+                } else {
+                    let addr = ranges + i + range + (cp - start) as usize * 2;
+                    let g = r.u16(addr)?;
+                    if g == 0 { 0 } else { g.wrapping_add(delta) }
+                }
+            }
+            Cmap::Format12(sub) => {
+                let n = r.u32(sub + 12)? as usize;
+                let (mut lo, mut hi) = (0usize, n);
+                let mut found = 0u32;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let g = sub + 16 + mid * 12;
+                    let (s, e) = (r.u32(g)?, r.u32(g + 4)?);
+                    if cp < s {
+                        hi = mid;
+                    } else if cp > e {
+                        lo = mid + 1;
+                    } else {
+                        found = r.u32(g + 8)? + (cp - s);
+                        break;
+                    }
+                }
+                found as u16
+            }
+        };
+        if g == 0 || g >= self.num_glyphs { None } else { Some(g) }
+    }
+
+    /// Advance width in font units.
+    pub fn advance(&self, g: u16) -> f32 {
+        let i = g.min(self.num_hmetrics - 1) as usize;
+        self.r().u16(self.hmtx + i * 4).unwrap_or(0) as f32
+    }
+
+    /// Kerning adjustment between two glyphs in font units.
+    pub fn kerning(&self, a: u16, b: u16) -> f32 {
+        if self.kern.is_empty() {
+            return 0.0;
+        }
+        self.kern.get(&((a as u32) << 16 | b as u32)).copied().unwrap_or(0) as f32
+    }
+
+    fn glyph_range(&self, g: u16) -> Option<(usize, usize)> {
+        let r = self.r();
+        let g = g as usize;
+        let (a, b) = if self.long_loca {
+            (r.u32(self.loca + g * 4)? as usize, r.u32(self.loca + g * 4 + 4)? as usize)
+        } else {
+            (r.u16(self.loca + g * 2)? as usize * 2, r.u16(self.loca + g * 2 + 2)? as usize * 2)
+        };
+        if b <= a || b > self.glyf_len {
+            return None;
+        }
+        Some((self.glyf + a, b - a))
+    }
+
+    /// Glyph outline in font units (y up). `None` for blank glyphs.
+    pub fn outline(&self, g: u16) -> Option<Path> {
+        let mut path = Path::new();
+        self.outline_into(g, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut path, 0)?;
+        if path.verbs.is_empty() { None } else { Some(path) }
+    }
+
+    fn outline_into(&self, g: u16, m: [f32; 6], path: &mut Path, depth: u32) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        let (off, len) = self.glyph_range(g)?;
+        let r = Reader(self.r().slice(off, len)?);
+        let ncont = r.i16(0)?;
+        if ncont >= 0 {
+            simple_glyph(r, ncont as usize, m, path)
+        } else {
+            self.composite_glyph(r, m, path, depth)
+        }
+    }
+
+    fn composite_glyph(&self, r: Reader, m: [f32; 6], path: &mut Path, depth: u32) -> Option<()> {
+        let mut o = 10;
+        loop {
+            let flags = r.u16(o)?;
+            let glyph = r.u16(o + 2)?;
+            o += 4;
+            let (dx, dy) = if flags & 1 != 0 {
+                let v = (r.i16(o)? as f32, r.i16(o + 2)? as f32);
+                o += 4;
+                v
+            } else {
+                let v = (r.u8(o)? as i8 as f32, r.u8(o + 1)? as i8 as f32);
+                o += 2;
+                v
+            };
+            // Point-matching placement (args not XY) is rare; treat as no offset.
+            let (dx, dy) = if flags & 2 != 0 { (dx, dy) } else { (0.0, 0.0) };
+            let f2 = |v: i16| v as f32 / 16384.0;
+            let (mut a, mut b, mut c, mut d) = (1.0, 0.0, 0.0, 1.0);
+            if flags & 0x8 != 0 {
+                a = f2(r.i16(o)?);
+                d = a;
+                o += 2;
+            } else if flags & 0x40 != 0 {
+                a = f2(r.i16(o)?);
+                d = f2(r.i16(o + 2)?);
+                o += 4;
+            } else if flags & 0x80 != 0 {
+                a = f2(r.i16(o)?);
+                b = f2(r.i16(o + 2)?);
+                c = f2(r.i16(o + 4)?);
+                d = f2(r.i16(o + 6)?);
+                o += 8;
+            }
+            // Compose child transform [a b c d dx dy] with parent m.
+            let cm = [
+                m[0] * a + m[2] * b,
+                m[1] * a + m[3] * b,
+                m[0] * c + m[2] * d,
+                m[1] * c + m[3] * d,
+                m[0] * dx + m[2] * dy + m[4],
+                m[1] * dx + m[3] * dy + m[5],
+            ];
+            self.outline_into(glyph, cm, path, depth + 1);
+            if flags & 0x20 == 0 {
+                break;
+            }
+        }
+        Some(())
+    }
+}
+
+fn simple_glyph(r: Reader, ncont: usize, m: [f32; 6], path: &mut Path) -> Option<()> {
+    if ncont == 0 {
+        return Some(());
+    }
+    let mut ends = Vec::with_capacity(ncont);
+    for i in 0..ncont {
+        ends.push(r.u16(10 + i * 2)? as usize);
+    }
+    let npts = *ends.last()? + 1;
+    if npts > 0xffff {
+        return None;
+    }
+    let ins_len = r.u16(10 + ncont * 2)? as usize;
+    let mut o = 12 + ncont * 2 + ins_len;
+    // Flags with repeat compression.
+    let mut flags = Vec::with_capacity(npts);
+    while flags.len() < npts {
+        let f = r.u8(o)?;
+        o += 1;
+        flags.push(f);
+        if f & 8 != 0 {
+            let n = r.u8(o)?;
+            o += 1;
+            for _ in 0..n {
+                flags.push(f);
+            }
+        }
+    }
+    flags.truncate(npts);
+    let read_coords = |short: u8, same: u8, o: &mut usize| -> Option<Vec<f32>> {
+        let mut v = Vec::with_capacity(npts);
+        let mut acc = 0i32;
+        for &f in &flags {
+            if f & short != 0 {
+                let d = r.u8(*o)? as i32;
+                *o += 1;
+                acc += if f & same != 0 { d } else { -d };
+            } else if f & same == 0 {
+                acc += r.i16(*o)? as i32;
+                *o += 2;
+            }
+            v.push(acc as f32);
+        }
+        Some(v)
+    };
+    let xs = read_coords(0x02, 0x10, &mut o)?;
+    let ys = read_coords(0x04, 0x20, &mut o)?;
+    let tf = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+
+    let mut start = 0usize;
+    for &end in &ends {
+        if end < start || end >= npts {
+            return None;
+        }
+        let pts: Vec<(f32, f32, bool)> = (start..=end).map(|i| {
+            let (x, y) = tf(xs[i], ys[i]);
+            (x, y, flags[i] & 1 != 0)
+        }).collect();
+        start = end + 1;
+        if pts.len() < 2 {
+            continue;
+        }
+        // Find an on-curve start point, or synthesize one between two offs.
+        let first_on = pts.iter().position(|p| p.2);
+        let (sx, sy, rot) = match first_on {
+            Some(i) => (pts[i].0, pts[i].1, i),
+            None => {
+                let (a, b) = (pts[0], pts[1]);
+                ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, 1)
+            }
+        };
+        path.move_to(sx, sy);
+        let n = pts.len();
+        let mut ctrl: Option<(f32, f32)> = None;
+        for k in 1..=n {
+            let p = pts[(rot + k) % n];
+            match (p.2, ctrl) {
+                (true, None) => {
+                    path.line_to(p.0, p.1);
+                }
+                (true, Some(c)) => {
+                    path.quad_to(c.0, c.1, p.0, p.1);
+                    ctrl = None;
+                }
+                (false, None) => ctrl = Some((p.0, p.1)),
+                (false, Some(c)) => {
+                    let mid = ((c.0 + p.0) * 0.5, (c.1 + p.1) * 0.5);
+                    path.quad_to(c.0, c.1, mid.0, mid.1);
+                    ctrl = Some((p.0, p.1));
+                }
+            }
+        }
+        if let Some(c) = ctrl {
+            path.quad_to(c.0, c.1, sx, sy);
+        }
+        path.close();
+    }
+    Some(())
+}
+
+fn parse_kern(r: Reader, k: usize, out: &mut HashMap<u32, i16>) {
+    let Some(ver) = r.u16(k) else { return };
+    if ver != 0 {
+        return; // Apple's version-1 kern tables are not used by fonts we load.
+    }
+    let n = r.u16(k + 2).unwrap_or(0) as usize;
+    let mut o = k + 4;
+    for _ in 0..n {
+        let (Some(len), Some(cov)) = (r.u16(o + 2), r.u16(o + 4)) else { return };
+        // Horizontal, format 0, not cross-stream.
+        if cov & 0x1 != 0 && cov >> 8 == 0 && cov & 0x4 == 0 {
+            let npairs = r.u16(o + 6).unwrap_or(0) as usize;
+            for i in 0..npairs {
+                let p = o + 14 + i * 6;
+                if let (Some(a), Some(b), Some(v)) = (r.u16(p), r.u16(p + 2), r.i16(p + 4)) {
+                    out.insert((a as u32) << 16 | b as u32, v);
+                }
+            }
+        }
+        o += len as usize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_garbage_without_panicking() {
+        assert!(Font::from_bytes(vec![0u8; 3], 0).is_err());
+        assert!(Font::from_bytes(vec![0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0], 0).is_err());
+        let mut junk = vec![0u8, 1, 0, 0, 0, 1];
+        junk.extend_from_slice(&[0; 6]);
+        junk.extend_from_slice(b"head");
+        junk.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 10]);
+        assert!(Font::from_bytes(junk, 0).is_err());
+    }
+}

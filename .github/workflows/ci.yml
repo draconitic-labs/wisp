@@ -27,4 +27,5 @@ jobs:
             probe.log
             form.log
             ax.log
+            access.log
             shots/

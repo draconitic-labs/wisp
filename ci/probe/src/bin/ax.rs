@@ -238,12 +238,14 @@ mod client {
         s
     }
 
-    /// Every element under `el`, depth first.
-    fn all(el: &Cf, out: &mut Vec<Cf>) {
+    /// Every element under `el`, depth first, with its depth.
+    fn all(el: &Cf, depth: usize, out: &mut Vec<(usize, Cf)>) {
         if let Some(ch) = attr(el, "AXChildren") {
             for c in items(ch.0) {
-                all(&c, out);
-                out.push(c);
+                let next = out.len();
+                out.push((depth, Cf(std::ptr::null())));
+                all(&c, depth + 1, out);
+                out[next].1 = c;
             }
         }
     }
@@ -252,10 +254,10 @@ mod client {
         attr(app, "AXWindows").and_then(|w| items(w.0).into_iter().next())
     }
 
-    fn elements(app: &Cf) -> Vec<Cf> {
+    fn elements(app: &Cf) -> Vec<(usize, Cf)> {
         let mut v = Vec::new();
         if let Some(w) = window(app) {
-            all(&w, &mut v);
+            all(&w, 0, &mut v);
         }
         v
     }
@@ -306,10 +308,11 @@ mod client {
         // SAFETY: a process id; we own the element.
         let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
         // The first request turns the app's bridge on; its tree follows.
-        let mut els = Vec::new();
+        // The window's own buttons are there before it.
+        let mut tree = Vec::new();
         for _ in 0..60 {
-            els = elements(&app);
-            if !els.is_empty() {
+            tree = elements(&app);
+            if tree.iter().any(|(_, e)| text_attr(e, "AXDescription") == "Add (0)") {
                 break;
             }
             pause(300);
@@ -319,9 +322,10 @@ mod client {
             return false;
         };
         c.check("window title", text_attr(&win, "AXTitle") == "Form", text_attr(&win, "AXTitle"));
-        for e in &els {
-            println!("node {}", describe(e));
+        for (depth, e) in &tree {
+            println!("node {}{}", "  ".repeat(*depth), describe(e));
         }
+        let els: Vec<Cf> = tree.into_iter().map(|(_, e)| e).collect();
 
         // What a reader finds.
         let label = |v: &str| {

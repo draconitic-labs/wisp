@@ -5,7 +5,11 @@
 //! (`org.freedesktop.Notifications`), file dialogs and URI opening (XDG
 //! desktop portals, which also work inside Flatpak sandboxes). On Windows
 //! through the shell: a notification balloon from the notification area,
-//! the Common Item Dialog, and `ShellExecuteW`.
+//! the Common Item Dialog, and `ShellExecuteW`. On macOS through AppKit's
+//! open and save panels, Launch Services, and AppleScript's `display
+//! notification` (an app's own notifications need it bundled and signed).
+//! A file dialog called off the main thread on macOS needs the app's event
+//! loop running there, which shows it.
 //!
 //! Every function blocks while it talks to the desktop, and file dialogs
 //! block until the user answers. Call them from a background task:
@@ -29,11 +33,15 @@ pub use linux::{notify, open_uri};
 mod windows;
 #[cfg(windows)]
 pub use windows::{notify, open_uri};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{notify, open_uri};
 
 use std::path::PathBuf;
 
 /// A native open/save dialog: the desktop's file-chooser portal on Linux,
-/// the Common Item Dialog on Windows.
+/// the Common Item Dialog on Windows, AppKit's panels on macOS.
 #[derive(Clone, Debug, Default)]
 pub struct FileDialog {
     title: String,

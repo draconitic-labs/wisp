@@ -9,7 +9,8 @@ pub mod linux;
 use crate::event::{Cursor, KeyEvent, PointerEvent};
 use crate::geom::{IRect, Size};
 use crate::render::raster::Target;
-use crate::ui::WindowRequest;
+use crate::ui::access::{AccessAction, AccessTree};
+use crate::ui::{WidgetId, WindowRequest};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,8 @@ pub enum PlatformEvent {
     Key(Handle, KeyEvent),
     /// Keyboard focus entered or left the window.
     Focus(Handle, bool),
+    /// Assistive technology asked a widget to act.
+    Access(Handle, WidgetId, AccessAction),
 }
 
 /// Wakes the event loop from another thread.
@@ -104,6 +107,13 @@ pub trait Backend {
     fn waker(&self) -> Waker;
     fn clipboard_set(&mut self, text: String);
     fn clipboard_get(&mut self) -> Option<String>;
+    /// Whether assistive technology is connected. While it is not, the
+    /// runtime does not build accessibility trees.
+    fn access_active(&self) -> bool {
+        false
+    }
+    /// What assistive technology should now see of a window.
+    fn update_access(&mut self, _w: Handle, _tree: AccessTree) {}
 }
 
 /// Pick the best backend for this session.

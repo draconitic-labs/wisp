@@ -24,6 +24,28 @@ pub enum IconKind {
     Circle,
 }
 
+impl IconKind {
+    /// What the icon shows, for screen readers (empty when decorative).
+    pub fn name(self) -> &'static str {
+        match self {
+            IconKind::Check => "Check",
+            IconKind::Close => "Close",
+            IconKind::Plus => "Plus",
+            IconKind::Minus => "Minus",
+            IconKind::ChevronDown => "Down",
+            IconKind::ChevronUp => "Up",
+            IconKind::ChevronLeft => "Left",
+            IconKind::ChevronRight => "Right",
+            IconKind::Maximize => "Maximize",
+            IconKind::Restore => "Restore",
+            IconKind::Menu => "Menu",
+            IconKind::Search => "Search",
+            IconKind::Trash => "Trash",
+            IconKind::Circle => "",
+        }
+    }
+}
+
 /// Path of an icon in 24×24 units (stroke icons).
 pub fn icon_path(kind: IconKind) -> Path {
     let mut p = Path::new();
@@ -127,6 +149,10 @@ impl Icon {
 }
 
 impl<M> Widget<M> for Icon {
+    /// Not exposed on its own, but it names an icon-only button.
+    fn access(&self, _cx: &crate::ui::AccessCx) -> crate::ui::access::Access {
+        crate::ui::access::Access::default().name(self.kind.name())
+    }
     fn layout(&mut self, _cx: &mut LayoutCx, bc: Constraints) -> Size {
         bc.constrain(Size::new(self.size, self.size))
     }

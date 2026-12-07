@@ -125,6 +125,9 @@ impl<M> Widget<M> for Scroll<M> {
     fn event(&mut self, cx: &mut EventCx<M>, ev: &Event, size: Size) -> bool {
         scroll_event(cx, ev, size)
     }
+    fn access(&self, _cx: &crate::ui::AccessCx) -> crate::ui::access::Access {
+        crate::ui::access::Access::new(crate::ui::access::Role::ScrollArea)
+    }
     fn children(&self) -> &[Element<M>] {
         &self.child
     }
@@ -183,6 +186,9 @@ impl<M> Widget<M> for VirtualList<M> {
     }
     fn event(&mut self, cx: &mut EventCx<M>, ev: &Event, size: Size) -> bool {
         scroll_event(cx, ev, size)
+    }
+    fn access(&self, _cx: &crate::ui::AccessCx) -> crate::ui::access::Access {
+        crate::ui::access::Access::new(crate::ui::access::Role::List)
     }
     fn children(&self) -> &[Element<M>] {
         &self.rows

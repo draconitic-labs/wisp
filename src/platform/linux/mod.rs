@@ -1,5 +1,7 @@
-//! Linux backends: Wayland first, X11 as fallback.
+//! Linux backends: Wayland first, X11 as fallback, either one with the
+//! AT-SPI accessibility bridge.
 
+pub(crate) mod atspi;
 pub(crate) mod cursor;
 pub mod dbus;
 pub(crate) mod keys;
@@ -7,11 +9,88 @@ pub(crate) mod sys;
 pub mod wayland;
 pub mod x11;
 
-use super::Backend;
+use super::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
+use crate::event::Cursor;
+use crate::geom::IRect;
+use crate::render::raster::Target;
+use crate::ui::WindowRequest;
+use crate::ui::access::AccessTree;
+use std::time::Duration;
+
+/// Connect to the session's display server (see [`open_display`]) and start
+/// the accessibility bridge.
+pub fn open() -> std::io::Result<Box<dyn Backend>> {
+    let display = open_display()?;
+    let bridge = atspi::Bridge::start(display.waker());
+    Ok(Box::new(Linux { display, bridge }))
+}
+
+/// A display backend with the accessibility bridge beside it.
+struct Linux {
+    display: Box<dyn Backend>,
+    bridge: Option<atspi::Bridge>,
+}
+
+impl Backend for Linux {
+    fn create_window(&mut self, opts: &WindowOptions) -> std::io::Result<Handle> {
+        self.display.create_window(opts)
+    }
+    fn destroy_window(&mut self, w: Handle) {
+        if let Some(b) = &self.bridge {
+            b.update(w, None);
+        }
+        self.display.destroy_window(w);
+    }
+    fn set_title(&mut self, w: Handle, title: &str) {
+        self.display.set_title(w, title);
+    }
+    fn set_cursor(&mut self, w: Handle, cursor: Cursor) {
+        self.display.set_cursor(w, cursor);
+    }
+    fn window_request(&mut self, w: Handle, r: WindowRequest) {
+        self.display.window_request(w, r);
+    }
+    fn needs_client_decorations(&self, w: Handle) -> bool {
+        self.display.needs_client_decorations(w)
+    }
+    fn can_present(&self, w: Handle) -> bool {
+        self.display.can_present(w)
+    }
+    fn present(&mut self, w: Handle, damage: Option<&[IRect]>, draw: &mut dyn FnMut(&mut Target, &[IRect])) {
+        self.display.present(w, damage, draw);
+    }
+    fn request_frame(&mut self, w: Handle) {
+        self.display.request_frame(w);
+    }
+    fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> std::io::Result<()> {
+        self.display.wait(timeout, out)?;
+        if let Some(b) = &self.bridge {
+            out.extend(b.take_actions().into_iter().map(|(h, id, a)| PlatformEvent::Access(h, id, a)));
+        }
+        Ok(())
+    }
+    fn waker(&self) -> Waker {
+        self.display.waker()
+    }
+    fn clipboard_set(&mut self, text: String) {
+        self.display.clipboard_set(text);
+    }
+    fn clipboard_get(&mut self) -> Option<String> {
+        self.display.clipboard_get()
+    }
+    fn access_active(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|b| b.active())
+    }
+    fn update_access(&mut self, w: Handle, tree: AccessTree) {
+        if let Some(b) = &self.bridge {
+            b.update(w, Some(tree));
+        }
+    }
+}
 
 /// Connect to the session's display server: Wayland when `WAYLAND_DISPLAY`
 /// is set (override with `WISP_BACKEND=x11`), otherwise X11.
-pub fn open() -> std::io::Result<Box<dyn Backend>> {
+pub fn open_display() -> std::io::Result<Box<dyn Backend>> {
     let choice = std::env::var("WISP_BACKEND").unwrap_or_default();
     let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some();
     if choice != "x11" && wayland_session {

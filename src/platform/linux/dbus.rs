@@ -1,9 +1,11 @@
 //! A small D-Bus client: SASL EXTERNAL authentication, the binary wire
 //! format, method calls and signals. Enough to talk to desktop services
-//! (notifications, XDG portals) without libdbus or a bindings crate.
+//! (notifications, XDG portals) and to serve objects (the AT-SPI bridge)
+//! without libdbus or a bindings crate.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -403,6 +405,11 @@ impl Message {
         }
     }
 
+    /// An error reply to `call`.
+    pub fn error(call: &Message, name: &str, text: &str) -> Message {
+        Message { kind: Kind::Error, error_name: Some(name.into()), body: vec![Value::str(text)], ..Message::reply_to(call, vec![]) }
+    }
+
     pub fn signal(path: &str, iface: &str, member: &str, body: Vec<Value>) -> Message {
         Message { kind: Kind::Signal, destination: None, ..Message::call("", path, iface, member, body) }
     }
@@ -567,6 +574,34 @@ impl Connection {
             Some(m) => Ok(Some(m)),
             None => self.read_message(timeout),
         }
+    }
+
+    /// The socket, for polling.
+    pub fn fd(&self) -> RawFd {
+        self.sock.as_raw_fd()
+    }
+
+    /// Every complete message, held ones first, after reading what the
+    /// socket has without waiting.
+    pub fn read_available(&mut self) -> io::Result<Vec<Message>> {
+        self.sock.set_nonblocking(true)?;
+        let mut buf = [0u8; 16384];
+        let read = loop {
+            match self.sock.read(&mut buf) {
+                Ok(0) => break Err(err("D-Bus connection closed")),
+                Ok(n) => self.inbuf.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.sock.set_nonblocking(false)?;
+        read?;
+        let mut out: Vec<Message> = self.queue.drain(..).collect();
+        while let Some(m) = self.parse_one()? {
+            out.push(m);
+        }
+        Ok(out)
     }
 
     /// Next message from the socket, ignoring the queue.

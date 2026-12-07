@@ -6,7 +6,8 @@ use crate::color::Color;
 use crate::event::{Cursor, Event, Key, MouseButton, PointerKind};
 use crate::geom::{Insets, Point, Radii, Rect, Size};
 use crate::render::path::Path;
-use crate::ui::{Constraints, Element, EventCx, LayoutCx, PaintCx, Theme, Widget};
+use crate::ui::access::{Access, AccessAction, Range, Role};
+use crate::ui::{AccessCx, Constraints, Element, EventCx, LayoutCx, PaintCx, Theme, Widget};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -149,8 +150,15 @@ impl<M: Clone> Widget<M> for Button<M> {
                 cx.emit(msg);
                 true
             }
+            Event::Access(AccessAction::Click) => {
+                cx.emit(msg);
+                true
+            }
             _ => false,
         }
+    }
+    fn access(&self, _cx: &AccessCx) -> Access {
+        Access { disabled: self.on_press.is_none(), ..Access::new(Role::Button) }
     }
     fn children(&self) -> &[Element<M>] {
         &self.child
@@ -306,8 +314,21 @@ impl<M> Widget<M> for Toggle<M> {
                 self.toggle(cx);
                 true
             }
+            Event::Access(AccessAction::Click) => {
+                self.toggle(cx);
+                true
+            }
             _ => false,
         }
+    }
+    fn access(&self, _cx: &AccessCx) -> Access {
+        let role = match self.kind {
+            ToggleKind::Checkbox => Role::CheckBox,
+            ToggleKind::Switch => Role::Switch,
+            ToggleKind::Radio => Role::RadioButton,
+        };
+        let name = self.label.as_ref().map(|l| l.content().to_string()).unwrap_or_default();
+        Access { name, checked: Some(self.on), disabled: self.on_change.is_none(), ..Access::new(role) }
     }
     fn focusable(&self) -> bool {
         self.on_change.is_some()
@@ -416,8 +437,21 @@ impl<M> Widget<M> for Slider<M> {
                 cx.request_paint();
                 true
             }
+            Event::Access(AccessAction::SetValue(v)) => {
+                let v = self.snap(*v as f32);
+                self.value = v;
+                if let Some(f) = &self.on_change {
+                    cx.emit(f(v));
+                }
+                cx.request_paint();
+                true
+            }
             _ => false,
         }
+    }
+    fn access(&self, _cx: &AccessCx) -> Access {
+        let value = Range { value: self.value as f64, min: self.min as f64, max: self.max as f64, step: self.step as f64 };
+        Access { value: Some(value), disabled: self.on_change.is_none(), ..Access::new(Role::Slider) }
     }
     fn focusable(&self) -> bool {
         self.on_change.is_some()
@@ -448,6 +482,10 @@ impl Progress {
 }
 
 impl<M> Widget<M> for Progress {
+    fn access(&self, _cx: &AccessCx) -> Access {
+        let value = self.value.map(|v| Range { value: v.clamp(0.0, 1.0) as f64, min: 0.0, max: 1.0, step: 0.0 });
+        Access { value, ..Access::new(Role::ProgressBar) }
+    }
     fn layout(&mut self, _cx: &mut LayoutCx, bc: Constraints) -> Size {
         let w = if bc.max.w.is_finite() { bc.max.w } else { 200.0 };
         bc.constrain(Size::new(w, self.height))
@@ -492,6 +530,10 @@ impl Spinner {
 }
 
 impl<M> Widget<M> for Spinner {
+    /// A busy indicator: an indeterminate progress bar.
+    fn access(&self, _cx: &AccessCx) -> Access {
+        Access::new(Role::ProgressBar)
+    }
     fn layout(&mut self, _cx: &mut LayoutCx, bc: Constraints) -> Size {
         bc.constrain(Size::new(self.size, self.size))
     }

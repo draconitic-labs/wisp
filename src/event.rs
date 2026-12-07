@@ -96,6 +96,9 @@ pub enum Event {
     FocusLost,
     /// A timer requested with `request_timer` fired.
     Timer(u64),
+    /// A request from assistive technology (a screen reader pressing a
+    /// button, setting a slider). `Focus` is handled by the tree.
+    Access(crate::ui::access::AccessAction),
 }
 
 /// Mouse cursor shapes a widget can ask for.

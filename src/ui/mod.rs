@@ -6,6 +6,7 @@
 //! focus, caret and scroll changes repaint without rebuilding, and the
 //! display-list diff limits rasterization to pixels that actually changed.
 
+pub mod access;
 pub mod theme;
 pub mod widgets;
 
@@ -14,6 +15,7 @@ use crate::event::{Cursor, Event, Key, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Rect, Size};
 use crate::render::{DisplayList, FxHasher, Painter};
 use crate::text::Fonts;
+use access::{Access, AccessAction, AccessNode, AccessTree, Role};
 use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -92,11 +94,19 @@ pub struct Element<M> {
     pub height: Length,
     pos: Point,
     size: Size,
+    access_label: Option<String>,
 }
 
 impl<M> Element<M> {
     pub fn new(w: impl Widget<M> + 'static) -> Self {
-        Element { widget: Box::new(w), id: 0, key: None, width: Length::Shrink, height: Length::Shrink, pos: Point::ZERO, size: Size::ZERO }
+        Element { widget: Box::new(w), id: 0, key: None, width: Length::Shrink, height: Length::Shrink, pos: Point::ZERO, size: Size::ZERO, access_label: None }
+    }
+    /// The name a screen reader announces for this element, in place of the
+    /// one it would get from its content: `icon_button(IconKind::Trash)
+    /// .access_label("Delete item")`.
+    pub fn access_label(mut self, name: impl Into<String>) -> Self {
+        self.access_label = Some(name.into());
+        self
     }
     pub fn width(mut self, l: impl Into<Length>) -> Self {
         self.width = l.into();
@@ -246,6 +256,23 @@ pub trait Widget<M> {
     /// Clip children (and hit testing) to this widget's bounds.
     fn clips(&self) -> bool {
         false
+    }
+    /// What assistive technology sees of this widget. The default,
+    /// [`Role::None`], exposes the children in its place.
+    fn access(&self, _cx: &AccessCx) -> Access {
+        Access::default()
+    }
+}
+
+/// Context for [`Widget::access`]: the widget's persistent state.
+pub struct AccessCx<'a> {
+    store: &'a StateStore,
+    id: WidgetId,
+}
+
+impl AccessCx<'_> {
+    pub fn state<T: 'static>(&self) -> Option<&T> {
+        self.store.get(self.id)
     }
 }
 
@@ -868,6 +895,35 @@ impl<M> UiTree<M> {
         self.focus_order.first().copied()
     }
 
+    /// The window as assistive technology sees it (call after layout).
+    pub fn access_tree(&self, title: &str) -> AccessTree {
+        let mut t = AccessTree { title: title.to_string(), active: self.window_focused, size: self.size, ..Default::default() };
+        if let Some(root) = &self.root {
+            let mut top = Vec::new();
+            access_walk(root, None, &self.store, &self.info, &mut t.nodes, &mut top);
+            t.children = top;
+        }
+        t.focus = self.focus.filter(|f| t.nodes.contains_key(f));
+        t
+    }
+
+    /// Carry out a request from assistive technology. Returns messages
+    /// emitted.
+    pub fn access_action(&mut self, id: WidgetId, action: AccessAction, env: &mut Env) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        if action == AccessAction::Focus {
+            if self.focus_order.contains(&id) {
+                focus = FocusChange::Set(id);
+            }
+        } else {
+            self.deliver(id, &Event::Access(action), env, &mut out, &mut focus);
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        out
+    }
+
     fn absorb_requests(&mut self) {
         if std::mem::take(&mut self.requests.layout) {
             self.needs_layout = true;
@@ -888,6 +944,53 @@ fn index_tree<M>(el: &Element<M>, origin: Point, clip: Rect, parent: Option<Widg
     let child_clip = if el.widget.clips() { clip.intersect(&rect) } else { clip };
     for c in el.widget.children() {
         index_tree(c, rect.origin(), child_clip, Some(el.id), info, focus);
+    }
+}
+
+/// Add the exposed nodes of `el`'s subtree under `parent`.
+fn access_walk<M>(el: &Element<M>, parent: Option<WidgetId>, store: &StateStore, info: &HashMap<WidgetId, NodeInfo>, nodes: &mut HashMap<WidgetId, AccessNode>, siblings: &mut Vec<WidgetId>) {
+    let mut a = el.widget.access(&AccessCx { store, id: el.id });
+    if let Some(l) = &el.access_label {
+        a.name = l.clone();
+    }
+    if a.role == Role::None {
+        for c in el.widget.children() {
+            access_walk(c, parent, store, info, nodes, siblings);
+        }
+        return;
+    }
+    let mut children = Vec::new();
+    if a.role.is_leaf() {
+        if a.name.is_empty() {
+            // Text inside names the control; icons only when there is none.
+            let (mut text, mut other) = (Vec::new(), Vec::new());
+            for c in el.widget.children() {
+                content_names(c, store, &mut text, &mut other);
+            }
+            a.name = if text.is_empty() { other } else { text }.join(" ");
+        }
+    } else {
+        for c in el.widget.children() {
+            access_walk(c, Some(el.id), store, info, nodes, &mut children);
+        }
+    }
+    let bounds = info.get(&el.id).map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |i| i.rect);
+    siblings.push(el.id);
+    nodes.insert(el.id, AccessNode { access: a, parent, children, bounds, focusable: el.widget.focusable() });
+}
+
+/// The names inside a control: labels' text, and other names apart.
+fn content_names<M>(el: &Element<M>, store: &StateStore, text: &mut Vec<String>, other: &mut Vec<String>) {
+    let mut a = el.widget.access(&AccessCx { store, id: el.id });
+    if let Some(l) = &el.access_label {
+        a.name = l.clone();
+    }
+    if !a.name.is_empty() {
+        if a.role == Role::Label { text } else { other }.push(a.name);
+        return;
+    }
+    for c in el.widget.children() {
+        content_names(c, store, text, other);
     }
 }
 

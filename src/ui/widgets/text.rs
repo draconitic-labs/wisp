@@ -3,7 +3,8 @@
 use crate::color::Color;
 use crate::geom::{Point, Size};
 use crate::text::{FamilyId, TextAlign, TextLayout, TextStyle, Weight};
-use crate::ui::{Constraints, LayoutCx, PaintCx, Widget};
+use crate::ui::access::{Access, Role};
+use crate::ui::{AccessCx, Constraints, LayoutCx, PaintCx, Widget};
 use std::borrow::Cow;
 
 /// Which theme color a text uses when none is set explicitly. Without a
@@ -44,6 +45,10 @@ impl Text {
             wrap: true,
             laid: TextLayout::default(),
         }
+    }
+    /// The text shown.
+    pub fn content(&self) -> &str {
+        &self.content
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = Some(s);
@@ -113,6 +118,9 @@ pub(crate) fn tone_color(theme: &crate::ui::Theme, tone: TextTone) -> Color {
 }
 
 impl<M> Widget<M> for Text {
+    fn access(&self, _cx: &AccessCx) -> Access {
+        Access::new(Role::Label).name(self.content.to_string())
+    }
     fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
         let style = self.style(cx.theme.font_size);
         let max_w = if self.wrap && bc.max.w.is_finite() { Some(bc.max.w) } else { None };

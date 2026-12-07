@@ -158,6 +158,13 @@ for _, _, v in data:
 script_idx = {name: iso_list.index(iso) for name, iso in sc_iso.items() if iso in iso_list}
 tables["SCRIPT"] = ranges(fill(0, [data], script_idx))
 consts.append(("SCRIPT", iso_list))
+sc_long = {}
+for ln in lines("PropertyValueAliases.txt"):
+    ln = ln.split("#", 1)[0].strip()
+    parts = [p.strip() for p in ln.split(";")] if ln else []
+    if parts and parts[0] == "sc":
+        sc_long[parts[1]] = parts[2]
+script_names = [sc_long[iso] for iso in iso_list]
 
 # Grapheme_Cluster_Break (low 4 bits), Extended_Pictographic (bit 4) and
 # Indic_Conjunct_Break (bits 5-6: 1 Linker, 2 Consonant, 3 Extend).
@@ -202,24 +209,44 @@ for a, b, v in data:
         c[cp] = int(v)
 tables["COMBINING_CLASS"] = ranges(c)
 
-# Line breaking, reduced to the classes the line breaker distinguishes:
-# AL (ordinary), SP, BK (hard break), ID (break on either side), BA (break
-# after), BB (break before), OP (no break after), CL (no break before), GL
-# (no break on either side), ZW (break opportunity), CM (attaches).
-LB = ["AL", "SP", "BK", "ID", "BA", "BB", "OP", "CL", "GL", "ZW", "CM"]
-lb_idx = emit_enum("LB", LB)
+# Line_Break (UAX #14), low 6 bits, with rule LB1 applied: AI, SG and XX
+# become AL; SA becomes CM for marks and AL otherwise; CJ becomes NS. QU is
+# split by general category into QU_PI, QU_PF and QU (the rest). Bit 6 is
+# East_Asian_Width F, W or H; bit 7 is Extended_Pictographic and unassigned.
 lba = aliases("lb")
-lb_map = {short: lb_idx["AL"] for short in set(lba.values())}
-for short in LB:
-    lb_map[short] = lb_idx[short]
-for short, to in [("CR", "BK"), ("LF", "BK"), ("NL", "BK"), ("H2", "ID"), ("H3", "ID"), ("JL", "ID"),
-                  ("JV", "ID"), ("JT", "ID"), ("EB", "ID"), ("CJ", "CL"), ("NS", "CL"), ("CP", "CL"),
-                  ("EX", "CL"), ("IS", "CL"), ("SY", "CL"), ("B2", "BA"), ("HH", "BA"), ("HY", "BA"),
-                  ("WJ", "GL"), ("ZWJ", "GL"), ("EM", "CM"), ("VF", "CM"), ("VI", "CM")]:
-    lb_map[short] = lb_idx[to]
+gc_of = bytearray(MAXCP)  # 0 other, 1 Mn/Mc, 2 Pi, 3 Pf, 4 Cn
+gc_of[:] = bytes([4]) * MAXCP
+_, data = read_prop("extracted/DerivedGeneralCategory.txt")
+for a, b, v in data:
+    k = {"Mn": 1, "Mc": 1, "Pi": 2, "Pf": 3, "Cn": 4}.get(v, 0)
+    for cp in range(a, b + 1):
+        gc_of[cp] = k
+LB = sorted(set(lba.values()) - {"AI", "SG", "XX", "CJ", "SA"})
+LB.remove("AL")
+LB = ["AL"] + LB + ["QU_PI", "QU_PF"]
+lb_idx = emit_enum("LB", LB)
+lb_map = {short: lb_idx[short] for short in LB if short in lba.values()}
+lb_map.update({"AI": lb_idx["AL"], "SG": lb_idx["AL"], "XX": lb_idx["AL"], "CJ": lb_idx["NS"], "SA": 255})
 d, data = read_prop("extracted/DerivedLineBreak.txt")
 d = [(a, b, lba[v]) for a, b, v in d]
-tables["LINE_BREAK"] = ranges(fill(0, [d, data], lb_map))
+lb = fill(lb_idx["AL"], [d, [(a, b, lba[v]) for a, b, v in data]], lb_map)
+for cp in range(MAXCP):
+    v = lb[cp]
+    if v == 255:
+        lb[cp] = lb_idx["CM"] if gc_of[cp] == 1 else lb_idx["AL"]
+    elif v == lb_idx["QU"] and gc_of[cp] in (2, 3):
+        lb[cp] = lb_idx["QU_PI"] if gc_of[cp] == 2 else lb_idx["QU_PF"]
+assert len(LB) <= 64
+eaw_d, eaw = read_prop("EastAsianWidth.txt")
+for a, b, v in eaw_d + eaw:
+    for cp in range(a, b + 1):
+        lb[cp] = (lb[cp] & 0xbf) | (0x40 if v in ("F", "W", "H") else 0)
+for a, b, v in emoji_data:
+    if v == "Extended_Pictographic":
+        for cp in range(a, b + 1):
+            if gc_of[cp] == 4:
+                lb[cp] |= 0x80
+tables["LINE_BREAK"] = ranges(lb)
 
 # Indic categories (values are the long names used in the files), limited
 # to the blocks the Indic shaper handles: Devanagari through Malayalam,
@@ -317,6 +344,10 @@ for name, values in consts:
         out.append(f"pub(crate) static SCRIPT_TAGS: [[u8; 4]; {len(values)}] = [\n")
         for i in range(0, len(values), 12):
             out.append("    " + ", ".join(f"*b\"{v}\"" for v in values[i:i + 12]) + ",\n")
+        out.append("];\n\n")
+        out.append(f"pub(crate) static SCRIPT_NAMES: [&str; {len(values)}] = [\n")
+        for i in range(0, len(script_names), 8):
+            out.append("    " + ", ".join(f"\"{v}\"" for v in script_names[i:i + 8]) + ",\n")
         out.append("];\n\n")
         continue
     for i, v in enumerate(values):

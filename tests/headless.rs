@@ -89,3 +89,46 @@ fn hidpi_renders_at_device_resolution() {
     let p = h.pixmap(WindowId::MAIN).unwrap();
     assert_eq!((p.width, p.height), (600, 400));
 }
+
+fn press(h: &mut Headless<Counter>, key: Key) {
+    h.key(WindowId::MAIN, KeyEvent { key, text: None, mods: Default::default(), repeat: false });
+}
+
+/// The arrow keys move the caret on screen through bidirectional text, not
+/// in storage order. Needs a font with Hebrew, so it checks the layout used
+/// one before relying on it.
+#[test]
+fn arrows_move_visually_through_mixed_direction_text() {
+    let mut fonts = wisp::text::Fonts::system();
+    let l = fonts.layout("שלום", &Default::default(), None);
+    if l.glyphs.iter().any(|g| g.id == 0) {
+        eprintln!("no Hebrew font; skipped");
+        return;
+    }
+    let mut h = app();
+    h.click(WindowId::MAIN, Point::new(60.0, 100.0));
+    h.type_text(WindowId::MAIN, "ab שלום");
+    // The caret is at the end of the text, which shows at the left edge of
+    // the Hebrew word (its last letter is leftmost). One step left on screen
+    // passes the space; in storage order it would pass the last letter.
+    press(&mut h, Key::Left);
+    h.type_text(WindowId::MAIN, "X");
+    assert_eq!(h.app().name, "abX שלום");
+    // Home, then right through "ab", the space and into the Hebrew word
+    // from its left: the next stop is between its last two letters.
+    press(&mut h, Key::Home);
+    for _ in 0..5 {
+        press(&mut h, Key::Right);
+    }
+    h.type_text(WindowId::MAIN, "Y");
+    assert_eq!(h.app().name, "abX שלוYם");
+}
+
+#[test]
+fn backspace_removes_one_vowel_sign() {
+    let mut h = app();
+    h.click(WindowId::MAIN, Point::new(60.0, 100.0));
+    h.type_text(WindowId::MAIN, "कि");
+    press(&mut h, Key::Backspace);
+    assert_eq!(h.app().name, "क");
+}

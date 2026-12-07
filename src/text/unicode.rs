@@ -194,6 +194,11 @@ impl Script {
         d::SCRIPT_TAGS.get(self.0 as usize).copied().unwrap_or(*b"Zzzz")
     }
 
+    /// The script's Unicode name, e.g. `"Arabic"` or `"Old_Italic"`.
+    pub fn name(self) -> &'static str {
+        d::SCRIPT_NAMES.get(self.0 as usize).copied().unwrap_or("Unknown")
+    }
+
     /// Common, Inherited and Unknown take the script of the text around them.
     pub fn is_real(self) -> bool {
         self != Script::COMMON && self != Script::INHERITED && self != Script::UNKNOWN
@@ -277,13 +282,17 @@ pub fn combining_class(c: char) -> u8 {
     lookup(&d::COMBINING_CLASS, c as u32)
 }
 
-/// Line break class, reduced (see `tools/gen_unicode.py`).
+/// Line_Break class after rule LB1 (low 6 bits, see `tools/gen_unicode.py`),
+/// with East_Asian_Width F, W or H in bit 6 and Extended_Pictographic
+/// unassigned code points in bit 7.
 pub fn line_break(c: char) -> u8 {
     lookup(&d::LINE_BREAK, c as u32)
 }
 
-#[allow(unused_imports)]
-pub(crate) use d::{LB_AL, LB_BA, LB_BB, LB_BK, LB_CL, LB_CM, LB_GL, LB_ID, LB_OP, LB_SP, LB_ZW};
+pub(crate) use d::{
+    LB_AK, LB_AL, LB_AP, LB_AS, LB_B2, LB_BA, LB_BB, LB_BK, LB_CB, LB_CL, LB_CM, LB_CP, LB_CR, LB_EB, LB_EM, LB_EX, LB_GL, LB_H2, LB_H3, LB_HH, LB_HL, LB_HY, LB_ID, LB_IN, LB_IS, LB_JL, LB_JT, LB_JV, LB_LF, LB_NL, LB_NS,
+    LB_NU, LB_OP, LB_PO, LB_PR, LB_QU, LB_QU_PF, LB_QU_PI, LB_RI, LB_SP, LB_SY, LB_VF, LB_VI, LB_WJ, LB_ZW, LB_ZWJ,
+};
 
 /// Indic_Syllabic_Category (only for the blocks the Indic shaper handles).
 pub fn indic_syllabic(c: char) -> u8 {
@@ -429,7 +438,7 @@ mod tests {
         assert_eq!(combining_class('\u{0301}'), 230);
         assert_eq!(combining_class('a'), 0);
         assert_eq!(line_break(' '), LB_SP);
-        assert_eq!(line_break('中'), LB_ID);
+        assert_eq!(line_break('中') & 0x3f, LB_ID);
         assert!(is_default_ignorable('\u{200d}'));
         assert!(is_default_ignorable('\u{fe0f}'));
         assert!(!is_default_ignorable('a'));

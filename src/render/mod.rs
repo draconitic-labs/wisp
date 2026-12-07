@@ -337,12 +337,12 @@ impl<'a> Painter<'a> {
         let mut h = FxHasher::default();
         h.write_u8(4);
         for line in &layout.lines {
-            let y = ((o.y + line.baseline) * s).round() as i32;
             for g in &layout.glyphs[line.glyphs.clone()] {
                 if g.space {
                     continue;
                 }
-                let x = (o.x + g.x) * s;
+                let x = (o.x + g.x + g.offset.x) * s;
+                let y = ((o.y + line.baseline + g.offset.y) * s).round() as i32;
                 h.write_u32(g.face as u32 | (g.id as u32) << 16);
                 hf(&mut h, x);
                 h.write_u32(y as u32);

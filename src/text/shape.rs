@@ -90,12 +90,40 @@ fn cc_of(c: char) -> u8 {
 /// Shape `text[range]` in `font` for `script` and direction. Glyphs come
 /// back in visual order (reversed for right-to-left runs); clusters are byte
 /// offsets into `text`. Characters around the range give joining context.
+/// What shaping a script in one direction with one font needs, built once
+/// per font.
+pub(crate) struct ShapePlan {
+    shaper: Shaper,
+    gsub: ot::Plan,
+    gpos: ot::Plan,
+}
+
+impl ShapePlan {
+    fn new(font: &Font, script: Script, rtl: bool) -> ShapePlan {
+        let d = ot::Data(font.data());
+        let t = &font.ot;
+        let scripts = script.ot_tags();
+        let gsub_script = ot::plan(d, t, Table::Gsub, &scripts, &[]).script;
+        let shaper = shaper_for(script, gsub_script);
+        let has = |tag: &[u8; 4]| [Table::Gsub, Table::Gpos].iter().any(|&w| ot::plan(d, t, w, &scripts, &[F::new(tag, MASK_GLOBAL, 0)]).has_feature(tag));
+        let feats = features(shaper, script, rtl, has(b"rclt"));
+        let gsub = ot::plan(d, t, Table::Gsub, &scripts, &feats);
+        let gpos_feats: Vec<F> = feats.iter().map(|f| F { stage: 0, ..*f }).collect();
+        let gpos = ot::plan(d, t, Table::Gpos, &scripts, &gpos_feats);
+        ShapePlan { shaper, gsub, gpos }
+    }
+
+    fn get(font: &Font, script: Script, rtl: bool) -> std::sync::Arc<ShapePlan> {
+        let mut plans = font.plans.lock().unwrap_or_else(|e| e.into_inner());
+        plans.entry((script, rtl)).or_insert_with(|| std::sync::Arc::new(ShapePlan::new(font, script, rtl))).clone()
+    }
+}
+
 pub fn shape(font: &Font, text: &str, range: std::ops::Range<usize>, script: Script, rtl: bool) -> Vec<ShapedGlyph> {
     let d = ot::Data(font.data());
     let t = &font.ot;
-    let scripts = script.ot_tags();
-    let gsub_script = ot::plan(d, t, Table::Gsub, &scripts, &[]).script;
-    let shaper = shaper_for(script, gsub_script);
+    let plan = ShapePlan::get(font, script, rtl);
+    let shaper = plan.shaper;
 
     // Characters, with clusters at grapheme starts, mirrored for RTL.
     let run = &text[range.clone()];
@@ -123,13 +151,7 @@ pub fn shape(font: &Font, text: &str, range: std::ops::Range<usize>, script: Scr
         _ => {}
     }
 
-    // The plans.
-    let has = |tag: &[u8; 4]| [Table::Gsub, Table::Gpos].iter().any(|&w| ot::plan(d, t, w, &scripts, &[F::new(tag, MASK_GLOBAL, 0)]).has_feature(tag));
-    let feats = features(shaper, script, rtl, has(b"rclt"));
-    let gsub_plan = ot::plan(d, t, Table::Gsub, &scripts, &feats);
-    let gpos_feats: Vec<F> = feats.iter().map(|f| F { stage: 0, ..*f }).collect();
-    let gpos_plan = ot::plan(d, t, Table::Gpos, &scripts, &gpos_feats);
-
+    let (gsub_plan, gpos_plan) = (&plan.gsub, &plan.gpos);
     let norm = Norm { font, shaper, hebrew_fallback: shaper == Shaper::Hebrew && !gpos_plan.has_feature(b"mark") };
     let chars = norm.run(chars);
 
@@ -161,7 +183,7 @@ pub fn shape(font: &Font, text: &str, range: std::ops::Range<usize>, script: Scr
         .collect();
 
     // GSUB, in stages.
-    let indic = (shaper == Shaper::Indic).then(|| IndicPlan::new(font, script, &gsub_plan));
+    let indic = (shaper == Shaper::Indic).then(|| IndicPlan::new(font, script, gsub_plan));
     match shaper {
         Shaper::Arabic => arabic_joining(text, range.clone(), &mut buf, script == Script::MONGOLIAN),
         Shaper::Indic => indic.as_ref().expect("indic plan").categorize(&mut buf),
@@ -169,7 +191,7 @@ pub fn shape(font: &Font, text: &str, range: std::ops::Range<usize>, script: Scr
     }
     let mut scratch = vec![Pos::default(); buf.len()];
     let mut cx = ot::Ctx::new(d, t, Table::Gsub, rtl);
-    ot::apply_plan(&mut cx, &gsub_plan, &mut buf, &mut scratch, |stage, b| {
+    ot::apply_plan(&mut cx, gsub_plan, &mut buf, &mut scratch, |stage, b| {
         if let Some(ip) = &indic {
             ip.pause(stage, b);
         }
@@ -190,7 +212,7 @@ pub fn shape(font: &Font, text: &str, range: std::ops::Range<usize>, script: Scr
     let apply_kern = fallback_position && !(apply_gpos && gpos_plan.has_feature(b"kern")) && font.has_kern_table();
     if apply_gpos {
         let mut cx = ot::Ctx::new(d, t, Table::Gpos, rtl);
-        ot::apply_plan(&mut cx, &gpos_plan, &mut buf, &mut pos, |_, _| {});
+        ot::apply_plan(&mut cx, gpos_plan, &mut buf, &mut pos, |_, _| {});
     }
     if apply_kern {
         let cx = ot::Ctx::new(d, t, Table::Gpos, rtl);

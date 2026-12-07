@@ -19,7 +19,7 @@ use super::sys::{self, POLLIN, PollFd};
 use crate::geom::{Point, Rect};
 use crate::platform::{Handle, Waker};
 use crate::ui::WidgetId;
-use crate::ui::access::{Access, AccessAction, AccessTree, Role, TextState};
+use crate::ui::access::{Access, AccessAction, AccessTree, Role, TextState, TextUnit as Unit, text_unit};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -841,14 +841,6 @@ fn role_name(code: u32) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Unit {
-    Char,
-    Word,
-    Sentence,
-    Line,
-    Paragraph,
-}
 
 /// AtspiTextGranularity.
 fn granularity(g: u32) -> Unit {
@@ -873,40 +865,8 @@ fn boundary(b: u32) -> Unit {
 
 /// The unit of text around offset `o`, from its start to the next one's.
 fn unit(chars: &[char], line_starts: &[usize], u: Unit, o: i32) -> (i32, i32) {
-    let len = chars.len();
-    let o = (o.max(0) as usize).min(len);
-    if u == Unit::Char {
-        return if o < len { (o as i32, o as i32 + 1) } else { (len as i32, len as i32) };
-    }
-    let mut starts = vec![0];
-    match u {
-        Unit::Word => starts.extend((1..len).filter(|&k| chars[k].is_alphanumeric() && !chars[k - 1].is_alphanumeric())),
-        Unit::Sentence => {
-            let (mut last, mut gap) = (None, false);
-            for (k, &c) in chars.iter().enumerate() {
-                if c.is_whitespace() {
-                    gap = true;
-                } else {
-                    if gap && matches!(last, Some('.' | '!' | '?')) {
-                        starts.push(k);
-                    }
-                    last = Some(c);
-                    gap = false;
-                }
-            }
-        }
-        Unit::Line | Unit::Paragraph => {
-            if u == Unit::Line {
-                starts.extend(line_starts.iter().copied().filter(|&s| s < len));
-            }
-            starts.extend((1..len).filter(|&k| chars[k - 1] == '\n'));
-        }
-        Unit::Char => {}
-    }
-    starts.sort_unstable();
-    starts.dedup();
-    let k = starts.partition_point(|&s| s <= o) - 1;
-    (starts[k] as i32, starts.get(k + 1).copied().unwrap_or(len) as i32)
+    let (s, e) = text_unit(chars, line_starts, u, o.max(0) as usize);
+    (s as i32, e as i32)
 }
 
 fn locale() -> String {

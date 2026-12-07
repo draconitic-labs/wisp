@@ -1,13 +1,16 @@
 //! The Windows backend: Win32 windows that show the software renderer's
 //! pixels through GDI, keyboard and mouse input from window messages, input
-//! methods through IMM, the clipboard, and drag and drop through OLE. It
-//! calls the system's DLLs directly; there is no C library in between.
+//! methods through IMM, the clipboard, drag and drop through OLE, and
+//! screen readers through UI Automation. It calls the system's DLLs
+//! directly; there is no C library in between.
 
 mod com;
 mod dnd;
 mod sys;
+mod uia;
 
 use super::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
+use crate::ui::access::AccessTree;
 use crate::event::{Cursor, DragData, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::render::raster::Target;
@@ -531,6 +534,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_IME_CHAR => Some(0),
         WM_WAKE => Some(0),
+        WM_GETOBJECT => Some(uia::get_object(hwnd, wp, lp)),
+        WM_DESTROY => {
+            uia::destroyed(hwnd);
+            None
+        }
         dnd::WM_DRAG_DONE => {
             let _ = SHARED.with(|s| s.try_borrow_mut().map(|mut s| s.dragging = false));
             push(wp as HWND, PlatformEvent::DragEnded(wp as Handle, lp != 0));
@@ -798,7 +806,7 @@ impl Backend for Windows {
 
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
         self.pump();
-        if with(|s| s.events.is_empty()) {
+        if with(|s| s.events.is_empty()) && !uia::pending() {
             let now = Instant::now();
             let mut deadline = timeout.map(|t| now + t);
             with(|s| {
@@ -820,6 +828,7 @@ impl Backend for Windows {
             }
             out.append(&mut s.events);
         });
+        out.extend(uia::take_actions());
         Ok(())
     }
 
@@ -853,6 +862,14 @@ impl Backend for Windows {
         let out = global_units(clipboard_data(CF_UNICODETEXT)).map(|u| from_windows_text(&u));
         close_clipboard();
         out
+    }
+
+    fn access_active(&self) -> bool {
+        uia::active()
+    }
+
+    fn update_access(&mut self, w: Handle, tree: AccessTree) {
+        uia::update(w as HWND, tree);
     }
 
     fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {

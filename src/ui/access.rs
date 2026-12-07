@@ -1,7 +1,8 @@
 //! What assistive technology (screen readers, voice control, switch access)
 //! sees of a window: a tree of nodes, each with a role, a name and its
-//! state, built from the widget tree. A platform bridge (AT-SPI on Linux)
-//! serves it in the platform's protocol and sends [`AccessAction`]s back.
+//! state, built from the widget tree. A platform bridge (AT-SPI on Linux,
+//! UI Automation on Windows) serves it in the platform's protocol and sends
+//! [`AccessAction`]s back.
 //!
 //! Widgets describe themselves with [`Widget::access`](super::Widget::access).
 //! A widget with [`Role::None`] is not exposed: its children take its place.
@@ -156,4 +157,54 @@ pub enum AccessAction {
     SetValue(f64),
     /// Select text, in characters (`anchor == caret` moves the caret).
     SetSelection { anchor: usize, caret: usize },
+}
+
+/// A unit of text that assistive technology reads by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextUnit {
+    Char,
+    Word,
+    Sentence,
+    Line,
+    Paragraph,
+}
+
+/// The unit of text around character offset `o` (clamped to the text),
+/// from its start to the next one's. `line_starts` are the visual lines the
+/// layout made, as in [`TextState::line_starts`].
+pub fn text_unit(chars: &[char], line_starts: &[usize], u: TextUnit, o: usize) -> (usize, usize) {
+    let len = chars.len();
+    let o = o.min(len);
+    if u == TextUnit::Char {
+        return if o < len { (o, o + 1) } else { (len, len) };
+    }
+    let mut starts = vec![0];
+    match u {
+        TextUnit::Word => starts.extend((1..len).filter(|&k| chars[k].is_alphanumeric() && !chars[k - 1].is_alphanumeric())),
+        TextUnit::Sentence => {
+            let (mut last, mut gap) = (None, false);
+            for (k, &c) in chars.iter().enumerate() {
+                if c.is_whitespace() {
+                    gap = true;
+                } else {
+                    if gap && matches!(last, Some('.' | '!' | '?')) {
+                        starts.push(k);
+                    }
+                    last = Some(c);
+                    gap = false;
+                }
+            }
+        }
+        TextUnit::Line | TextUnit::Paragraph => {
+            if u == TextUnit::Line {
+                starts.extend(line_starts.iter().copied().filter(|&s| s < len));
+            }
+            starts.extend((1..len).filter(|&k| chars[k - 1] == '\n'));
+        }
+        TextUnit::Char => {}
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let k = starts.partition_point(|&s| s <= o) - 1;
+    (starts[k], starts.get(k + 1).copied().unwrap_or(len))
 }

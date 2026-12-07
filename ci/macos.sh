@@ -52,7 +52,7 @@ check "maximized" "maximized: true"
 check "command-q asks to close" "close requested"
 
 # Accessibility, from another process.
-WISP_ACCESS_LOG=1 "$bin/form" > form.log 2> access.log &
+"$bin/form" > form.log 2>&1 &
 form=$!
 sleep 3
 "$bin/ax" "$form" > ax.log 2>&1

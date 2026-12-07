@@ -10,9 +10,9 @@
 use super::cursor;
 use super::keys::{self, Keymap, ModState};
 use super::sys::{self, Mmap, POLLIN, POLLOUT, PollFd};
-use crate::event::{Cursor, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
-use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
+use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions, clip_surrounding};
 use crate::render::merge_rects;
 use crate::render::raster::Target;
 use crate::ui::{ResizeEdge, WindowRequest};
@@ -213,6 +213,7 @@ enum Obj {
     DataDevice,
     DataSource,
     DataOffer,
+    TextInput,
     /// Objects with no events we care about (pools, regions, viewports, cursor buffers).
     Quiet,
     /// Destroyed; events still in flight are ignored.
@@ -231,6 +232,15 @@ struct Globals {
     fractional: Option<u32>,
     viewporter: Option<u32>,
     cursor_shape: Option<u32>,
+    text_input_manager: Option<u32>,
+}
+
+/// Input method changes waiting for `zwp_text_input_v3.done`.
+#[derive(Default)]
+struct TiPending {
+    preedit: Option<(String, i32, i32)>,
+    commit: Option<String>,
+    delete: (u32, u32),
 }
 
 struct Slot {
@@ -342,6 +352,18 @@ pub struct Wayland {
     // Cursors for compositors without cursor-shape-v1.
     cursor_surface: Option<u32>,
     cursor_cache: HashMap<(Cursor, i32), Option<CursorBuf>>,
+    // Input methods (text-input-v3).
+    text_input: Option<u32>,
+    /// The window the compositor sends input method text to.
+    ti_focus: Option<Handle>,
+    /// Each window's focused text field.
+    ime_want: HashMap<Handle, ImeState>,
+    /// What the compositor was last told (`None`: disabled).
+    ti_sent: Option<ImeState>,
+    ti_pending: TiPending,
+    /// The last change came from the input method.
+    ti_from_ime: bool,
+    ti_preedit_shown: bool,
 }
 
 /// Plain-text clipboard types, most preferred first.
@@ -429,6 +451,13 @@ impl Wayland {
             own_text: Arc::from(""),
             cursor_surface: None,
             cursor_cache: HashMap::new(),
+            text_input: None,
+            ti_focus: None,
+            ime_want: HashMap::new(),
+            ti_sent: None,
+            ti_pending: TiPending::default(),
+            ti_from_ime: false,
+            ti_preedit_shown: false,
         };
         wl.registry = wl.new_id(Obj::Registry);
         let r = wl.registry;
@@ -441,6 +470,11 @@ impl Wayland {
             let dd = wl.new_id(Obj::DataDevice);
             wl.conn.send(m, 1, &[Arg::U(dd), Arg::U(seat)]);
             wl.data_device = Some(dd);
+        }
+        if let (Some(m), Some((seat, _))) = (wl.g.text_input_manager, wl.g.seat) {
+            let ti = wl.new_id(Obj::TextInput);
+            wl.conn.send(m, 1, &[Arg::U(ti), Arg::U(seat)]);
+            wl.text_input = Some(ti);
         }
         wl.roundtrip()?; // seat capabilities, output scales, keymap
         Ok(wl)
@@ -614,6 +648,7 @@ impl Wayland {
             }
             (Obj::Pointer, _) => self.pointer_event(op, &mut r),
             (Obj::Keyboard, _) => self.keyboard_event(op, &mut r),
+            (Obj::TextInput, _) => self.text_input_event(op, &mut r),
             (Obj::DataDevice, 0) => {
                 let offer = r.u();
                 self.objects.insert(offer, Obj::DataOffer);
@@ -687,6 +722,7 @@ impl Wayland {
             "wp_fractional_scale_manager_v1" => self.g.fractional = Some(self.bind(name, iface, 1, Obj::Global)),
             "wp_viewporter" => self.g.viewporter = Some(self.bind(name, iface, 1, Obj::Global)),
             "wp_cursor_shape_manager_v1" => self.g.cursor_shape = Some(self.bind(name, iface, 1, Obj::Global)),
+            "zwp_text_input_manager_v3" => self.g.text_input_manager = Some(self.bind(name, iface, 1, Obj::Global)),
             _ => {}
         }
     }
@@ -911,6 +947,96 @@ impl Wayland {
             }
             _ => {}
         }
+    }
+
+    fn text_input_event(&mut self, op: u16, r: &mut Rd) {
+        match op {
+            0 => {
+                self.ti_focus = self.win_by_surface(r.u());
+                self.ti_sent = None;
+                self.ti_sync();
+            }
+            1 => {
+                // The input method is gone from this window: drop what it
+                // was composing.
+                if let Some(h) = self.ti_focus.take() {
+                    if std::mem::take(&mut self.ti_preedit_shown) {
+                        self.events.push(PlatformEvent::Ime(h, ImeEvent::Preedit { text: String::new(), cursor: None }));
+                    }
+                }
+                self.ti_sent = None;
+                self.ti_pending = TiPending::default();
+            }
+            2 => self.ti_pending.preedit = Some((r.s(), r.i(), r.i())),
+            3 => self.ti_pending.commit = Some(r.s()),
+            4 => self.ti_pending.delete = (r.u(), r.u()),
+            5 => {
+                // Applied in the protocol's order: delete, commit, preedit.
+                let p = std::mem::take(&mut self.ti_pending);
+                let Some(h) = self.ti_focus else { return };
+                let mut push = |e| self.events.push(PlatformEvent::Ime(h, e));
+                if p.delete != (0, 0) {
+                    push(ImeEvent::DeleteSurrounding { before: p.delete.0 as usize, after: p.delete.1 as usize });
+                }
+                if let Some(c) = p.commit.filter(|c| !c.is_empty()) {
+                    push(ImeEvent::Commit(c));
+                }
+                let (text, b, e) = p.preedit.unwrap_or_default();
+                if !text.is_empty() || self.ti_preedit_shown {
+                    let cursor = (b >= 0 && e >= 0).then_some((b as usize, e as usize));
+                    self.ti_preedit_shown = !text.is_empty();
+                    self.events.push(PlatformEvent::Ime(h, ImeEvent::Preedit { text, cursor }));
+                }
+                self.ti_from_ime = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Bring the compositor's view of the focused text field up to date.
+    fn ti_sync(&mut self) {
+        let Some(ti) = self.text_input else { return };
+        let want = self.ti_focus.and_then(|h| self.ime_want.get(&h)).cloned();
+        let sent = self.ti_sent.take();
+        match (&want, &sent) {
+            (None, None) => return,
+            (None, Some(_)) => self.conn.send(ti, 2, &[]),
+            (Some(w), _) => {
+                // Another field, or the field ended composing itself: start over.
+                let restart = sent.as_ref().is_none_or(|s| s.id != w.id || s.serial != w.serial);
+                if restart {
+                    if sent.is_some() {
+                        self.conn.send(ti, 2, &[]);
+                        self.conn.send(ti, 7, &[]);
+                    }
+                    self.conn.send(ti, 1, &[]);
+                }
+                let changed = |f: &dyn Fn(&ImeState) -> bool| restart || sent.as_ref().is_some_and(|s| f(s) != f(w));
+                if restart || sent.as_ref().is_some_and(|s| (&s.surrounding, s.cursor, s.anchor) != (&w.surrounding, w.cursor, w.anchor)) {
+                    if !restart && !self.ti_from_ime {
+                        self.conn.send(ti, 4, &[Arg::U(1)]);
+                    }
+                    let (text, cursor, anchor) = clip_surrounding(&w.surrounding, w.cursor, w.anchor);
+                    self.conn.send(ti, 3, &[Arg::S(text), Arg::I(cursor as i32), Arg::I(anchor as i32)]);
+                }
+                if changed(&|s| s.password) || changed(&|s| s.multiline) {
+                    let (hint, purpose) = match (w.password, w.multiline) {
+                        (true, _) => (0x40 | 0x80, 8),
+                        (false, true) => (0x200, 0),
+                        _ => (0, 0),
+                    };
+                    self.conn.send(ti, 5, &[Arg::U(hint), Arg::U(purpose)]);
+                }
+                if restart || sent.as_ref().is_some_and(|s| s.caret != w.caret) {
+                    let c = w.caret;
+                    self.conn.send(ti, 6, &[Arg::I(c.x.round() as i32), Arg::I(c.y.round() as i32), Arg::I(c.w.ceil().max(1.0) as i32), Arg::I(c.h.ceil() as i32)]);
+                }
+            }
+        }
+        self.conn.send(ti, 7, &[]);
+        self.ti_from_ime = false;
+        self.ti_sent = want;
+        let _ = self.conn.flush();
     }
 
     fn fire_repeat(&mut self) {
@@ -1187,6 +1313,11 @@ impl Backend for Wayland {
             self.kb_focus = None;
             self.repeat = None;
         }
+        self.ime_want.remove(&h);
+        if self.ti_focus == Some(h) {
+            self.ti_focus = None;
+            self.ti_sent = None;
+        }
         let _ = self.conn.flush();
     }
 
@@ -1345,6 +1476,15 @@ impl Backend for Wayland {
         let _ = self.conn.flush();
     }
 
+    fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {
+        match state {
+            Some(st) => self.ime_want.insert(w, st),
+            None => self.ime_want.remove(&w),
+        };
+        if self.ti_focus == Some(w) {
+            self.ti_sync();
+        }
+    }
     fn clipboard_get(&mut self) -> Option<String> {
         if self.own_source.is_some() {
             return Some(self.own_text.to_string());

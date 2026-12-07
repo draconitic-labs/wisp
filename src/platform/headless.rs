@@ -2,7 +2,7 @@
 //! snapshot tests, screenshots and rendering without a display.
 
 use super::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
-use crate::event::Cursor;
+use crate::event::{Cursor, ImeState};
 use crate::geom::IRect;
 use crate::render::Pixmap;
 use crate::render::raster::Target;
@@ -29,11 +29,13 @@ pub struct HeadlessBackend {
     pub pending: Vec<PlatformEvent>,
     pub clipboard: Option<String>,
     pub requests: Vec<(Handle, WindowRequest)>,
+    /// What the input method was last told, per window.
+    pub ime: HashMap<Handle, ImeState>,
 }
 
 impl HeadlessBackend {
     pub fn new(scale: f32) -> Self {
-        HeadlessBackend { windows: HashMap::new(), next: 1, scale, pending: Vec::new(), clipboard: None, requests: Vec::new() }
+        HeadlessBackend { windows: HashMap::new(), next: 1, scale, pending: Vec::new(), clipboard: None, requests: Vec::new(), ime: HashMap::new() }
     }
 }
 
@@ -92,5 +94,11 @@ impl Backend for HeadlessBackend {
     }
     fn clipboard_get(&mut self) -> Option<String> {
         self.clipboard.clone()
+    }
+    fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {
+        match state {
+            Some(st) => self.ime.insert(w, st),
+            None => self.ime.remove(&w),
+        };
     }
 }

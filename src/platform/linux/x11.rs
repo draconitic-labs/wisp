@@ -3,11 +3,12 @@
 //! damaged rectangles only; the window keeps a client-side back buffer so
 //! `Expose` is answered without re-rendering.
 
+use super::ibus::{self, Ibus, IbusEvent};
 use super::keys;
 use super::sys::{self, POLLIN, POLLOUT, PollFd};
-use crate::event::{Cursor, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
+use crate::event::{Cursor, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
-use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions};
+use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions, clip_surrounding};
 use crate::render::raster::Target;
 use crate::ui::{ResizeEdge, WindowRequest};
 use std::collections::{HashMap, VecDeque};
@@ -213,6 +214,15 @@ pub struct X11 {
     last_release: Option<(u8, u32)>,
     wake_r: OwnedFd,
     wake_w: Arc<File>,
+    // Input methods (IBus), connected when a text field first takes focus.
+    ibus: Option<Ibus>,
+    ibus_failed: bool,
+    /// Each window's focused text field.
+    ime_want: HashMap<Handle, ImeState>,
+    /// The window with keyboard focus.
+    ime_focus: Option<Handle>,
+    /// What IBus was last told (`None`: no field has focus).
+    ime_sent: Option<ImeState>,
 }
 
 impl X11 {
@@ -284,6 +294,11 @@ impl X11 {
             last_release: None,
             wake_r,
             wake_w: Arc::new(File::from(wake_w)),
+            ibus: None,
+            ibus_failed: false,
+            ime_want: HashMap::new(),
+            ime_focus: None,
+            ime_sent: None,
         };
         x.s.set_nonblocking()?;
         x.flush()?;
@@ -630,6 +645,117 @@ impl X11 {
         Modifiers { shift: state & 1 != 0, ctrl: state & 4 != 0, alt: state & 8 != 0, logo: state & 0x40 != 0 }
     }
 
+    fn key_event(sym: Option<u32>, code: u32, state: u16, repeat: bool) -> KeyEvent {
+        let key = sym.map(keys::keysym_to_key).unwrap_or(Key::Unknown(code));
+        let text = if state & (4 | 8 | 0x40) != 0 { None } else { sym.and_then(keys::keysym_to_char).filter(|c| !c.is_control()).map(String::from) };
+        KeyEvent { key, text, mods: Self::mods(state), repeat }
+    }
+
+    /// Keys go to IBus first while a text field in this window has focus.
+    fn ime_active(&self, win: Handle) -> bool {
+        self.ime_focus == Some(win) && self.ime_sent.is_some() && self.ibus.is_some()
+    }
+
+    /// Turn what IBus sent into events for the focused window.
+    fn ibus_drain(&mut self) {
+        let Some(ib) = &mut self.ibus else { return };
+        let evs = match ib.events() {
+            Ok(e) => e,
+            Err(_) => {
+                // IBus went away (restarted or quit): connect again next time.
+                self.ibus = None;
+                self.ime_sent = None;
+                return;
+            }
+        };
+        let Some(h) = self.ime_focus else { return };
+        for e in evs {
+            match e {
+                IbusEvent::Ime(ev) => self.events.push(PlatformEvent::Ime(h, ev)),
+                IbusEvent::Key { keysym, keycode, state } if state & ibus::RELEASE == 0 => {
+                    self.events.push(PlatformEvent::Key(h, Self::key_event(Some(keysym), keycode + 8, state as u16, false)));
+                }
+                IbusEvent::Key { .. } => {}
+            }
+        }
+    }
+
+    /// Bring IBus's view of the focused text field up to date.
+    fn ime_sync(&mut self) {
+        let want = self.ime_focus.and_then(|h| self.ime_want.get(&h)).cloned();
+        let sent = self.ime_sent.take();
+        let Some(w) = want else {
+            if let (Some(ib), Some(_)) = (&mut self.ibus, sent) {
+                ib.focus(false);
+            }
+            return;
+        };
+        if self.ibus.is_none() && !self.ibus_failed {
+            match Ibus::connect() {
+                Ok(ib) => self.ibus = Some(ib),
+                Err(e) => {
+                    self.ibus_failed = true;
+                    if e.kind() != io::ErrorKind::NotFound {
+                        eprintln!("wisp: no input method: IBus is unavailable ({e})");
+                    }
+                }
+            }
+        }
+        if self.ibus.is_none() {
+            return;
+        }
+        let restart = sent.as_ref().is_none_or(|s| s.id != w.id || s.serial != w.serial);
+        let caret_moved = restart || sent.as_ref().is_some_and(|s| s.caret != w.caret);
+        // IBus wants the caret in screen pixels.
+        let origin = if caret_moved { self.ime_focus.and_then(|h| self.root_origin(h).ok()) } else { None };
+        let scale = self.scale;
+        let Some(ib) = self.ibus.as_mut() else { return };
+        if restart {
+            if sent.is_some() {
+                ib.restart();
+            }
+            ib.focus(true);
+        }
+        if restart || sent.as_ref().is_some_and(|s| s.password != w.password) {
+            ib.set_content_type(w.password);
+        }
+        if restart || sent.as_ref().is_some_and(|s| (&s.surrounding, s.cursor, s.anchor) != (&w.surrounding, w.cursor, w.anchor)) {
+            let (text, cursor, anchor) = clip_surrounding(&w.surrounding, w.cursor, w.anchor);
+            ib.set_surrounding(text, cursor, anchor);
+        }
+        if let Some((ox, oy)) = origin {
+            let c = w.caret;
+            ib.set_cursor(ox + (c.x * scale).round() as i32, oy + (c.y * scale).round() as i32, (c.w * scale).ceil().max(1.0) as i32, (c.h * scale).ceil() as i32);
+        }
+        self.ime_sent = Some(w);
+    }
+
+    /// Focus left the window: commit or drop what IBus was composing.
+    fn ime_leave(&mut self, h: Handle) {
+        if let Some(ib) = &mut self.ibus {
+            if let Some(text) = ib.take_preedit_on_leave() {
+                self.events.push(PlatformEvent::Ime(h, ImeEvent::Commit(text)));
+            }
+            self.events.push(PlatformEvent::Ime(h, ImeEvent::Preedit { text: String::new(), cursor: None }));
+            if self.ime_sent.is_some() {
+                ib.focus(false);
+            }
+        }
+        self.ime_focus = None;
+        self.ime_sent = None;
+    }
+
+    /// Where a window's top-left corner is on the screen.
+    fn root_origin(&mut self, h: Handle) -> io::Result<(i32, i32)> {
+        let mut b = Vec::new();
+        p32(&mut b, h as u32);
+        p32(&mut b, self.root);
+        p32(&mut b, 0);
+        let seq = self.req(40, 0, &b);
+        let r = self.reply(seq)?;
+        Ok((g16(&r, 12) as i16 as i32, g16(&r, 14) as i16 as i32))
+    }
+
     fn pointer(&mut self, h: Handle, kind: PointerKind, x: i16, y: i16, state: u16) {
         self.pointer_pos = Point::new(x as f32 / self.scale, y as f32 / self.scale);
         let pe = PointerEvent { kind, pos: self.pointer_pos, mods: Self::mods(state), clicks: 1 };
@@ -663,15 +789,25 @@ impl X11 {
                         let repeat = self.last_release == Some((detail, time));
                         self.last_release = None;
                         let sym = self.keysym(detail, state);
-                        let key = sym.map(keys::keysym_to_key).unwrap_or(Key::Unknown(detail as u32));
-                        let text = if state & (4 | 8 | 0x40) != 0 {
-                            None
-                        } else {
-                            sym.and_then(keys::keysym_to_char).filter(|c| !c.is_control()).map(String::from)
-                        };
-                        self.events.push(PlatformEvent::Key(win, KeyEvent { key, text, mods: Self::mods(state), repeat }));
+                        if self.ime_active(win) {
+                            let took = self.ibus.as_mut().is_some_and(|ib| ib.process_key(sym.unwrap_or(0), detail as u32 - 8, state as u32));
+                            self.ibus_drain();
+                            if took {
+                                return Ok(());
+                            }
+                        }
+                        self.events.push(PlatformEvent::Key(win, Self::key_event(sym, detail as u32, state, repeat)));
                     }
-                    3 => self.last_release = Some((detail, time)),
+                    3 => {
+                        self.last_release = Some((detail, time));
+                        if self.ime_active(win) {
+                            let sym = self.keysym(detail, state).unwrap_or(0);
+                            if let Some(ib) = &mut self.ibus {
+                                ib.process_key(sym, detail as u32 - 8, state as u32 | ibus::RELEASE);
+                            }
+                            self.ibus_drain();
+                        }
+                    }
                     4 | 5 => {
                         let down = code == 4;
                         let wheel = |dx: f32, dy: f32| PointerKind::Wheel { dx, dy };
@@ -709,6 +845,12 @@ impl X11 {
                 let (detail, win, mode) = (m[1], g32(&m, 4) as Handle, m[8]);
                 if self.wins.contains_key(&win) && detail != 5 && detail != 7 && (mode == 0 || mode == 3) {
                     self.events.push(PlatformEvent::Focus(win, code == 9));
+                    if code == 9 {
+                        self.ime_focus = Some(win);
+                        self.ime_sync();
+                    } else if self.ime_focus == Some(win) {
+                        self.ime_leave(win);
+                    }
                 }
             }
             12 => {
@@ -927,6 +1069,11 @@ impl Backend for X11 {
     }
 
     fn destroy_window(&mut self, h: Handle) {
+        self.ime_want.remove(&h);
+        if self.ime_focus == Some(h) {
+            self.ime_focus = None;
+            self.ime_sent = None;
+        }
         if self.wins.remove(&h).is_some() {
             self.req(4, 0, &(h as u32).to_le_bytes());
             let _ = self.flush();
@@ -1027,7 +1174,13 @@ impl Backend for X11 {
                 }
             }
             let ms = deadline.map(|d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32).unwrap_or(-1);
-            let mut p = [PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 }, PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 }];
+            // IBus's socket is polled only when IBus is in use.
+            let ibus_fd = self.ibus.as_ref().map_or(-1, |ib| ib.fd());
+            let mut p = [
+                PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 },
+                PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 },
+                PollFd { fd: ibus_fd, events: POLLIN, revents: 0 },
+            ];
             sys::poll_fds(&mut p, ms)?;
             if p[0].revents != 0 {
                 self.read_some()?;
@@ -1036,6 +1189,9 @@ impl Backend for X11 {
                 let mut buf = [0u8; 64];
                 let mut f = File::from(self.wake_r.try_clone()?);
                 while matches!(f.read(&mut buf), Ok(n) if n == buf.len()) {}
+            }
+            if p[2].revents != 0 {
+                self.ibus_drain();
             }
             self.drain()?;
         }
@@ -1055,6 +1211,16 @@ impl Backend for X11 {
         Arc::new(move || {
             let _ = (&*w).write(&[1]);
         })
+    }
+
+    fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {
+        match state {
+            Some(st) => self.ime_want.insert(w, st),
+            None => self.ime_want.remove(&w),
+        };
+        if self.ime_focus == Some(w) {
+            self.ime_sync();
+        }
     }
 
     fn clipboard_set(&mut self, text: String) {

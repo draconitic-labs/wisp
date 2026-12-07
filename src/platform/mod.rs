@@ -6,7 +6,7 @@ pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-use crate::event::{Cursor, KeyEvent, PointerEvent};
+use crate::event::{Cursor, ImeEvent, ImeState, KeyEvent, PointerEvent};
 use crate::geom::{IRect, Size};
 use crate::render::raster::Target;
 use crate::ui::access::{AccessAction, AccessTree};
@@ -80,6 +80,8 @@ pub enum PlatformEvent {
     Focus(Handle, bool),
     /// Assistive technology asked a widget to act.
     Access(Handle, WidgetId, AccessAction),
+    /// An input method changed the focused text.
+    Ime(Handle, ImeEvent),
 }
 
 /// Wakes the event loop from another thread.
@@ -114,6 +116,34 @@ pub trait Backend {
     }
     /// What assistive technology should now see of a window.
     fn update_access(&mut self, _w: Handle, _tree: AccessTree) {}
+    /// Tell the input method about the window's focused text field, or
+    /// that it has none.
+    fn set_ime(&mut self, _w: Handle, _state: Option<ImeState>) {}
+}
+
+/// At most `MAX_SURROUNDING` bytes of `text` around the caret, on character
+/// boundaries, with the caret and anchor moved to match: input method
+/// protocols limit how much text one message carries.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn clip_surrounding(text: &str, cursor: usize, anchor: usize) -> (&str, usize, usize) {
+    const MAX_SURROUNDING: usize = 3800;
+    if text.len() <= MAX_SURROUNDING {
+        return (text, cursor, anchor);
+    }
+    let (lo, hi) = (cursor.min(anchor), cursor.max(anchor));
+    // Keep the caret's side of a selection too long to fit.
+    let (lo, hi) = if hi - lo > MAX_SURROUNDING / 2 { (cursor, cursor) } else { (lo, hi) };
+    let spare = (MAX_SURROUNDING - (hi - lo)) / 2;
+    let mut start = lo.saturating_sub(spare);
+    let mut end = (hi + spare).min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let anchor = anchor.clamp(start, end);
+    (&text[start..end], cursor - start, anchor - start)
 }
 
 /// Pick the best backend for this session.
@@ -125,5 +155,20 @@ pub fn default_backend() -> std::io::Result<Box<dyn Backend>> {
     #[cfg(not(target_os = "linux"))]
     {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "wisp: no native backend for this OS yet"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_surrounding;
+
+    #[test]
+    fn surrounding_text_is_clipped_around_the_caret() {
+        assert_eq!(clip_surrounding("short", 2, 1), ("short", 2, 1));
+        let s = "é".repeat(3000);
+        let (t, c, a) = clip_surrounding(&s, 3000, 2000);
+        assert!(t.len() <= 3800 && t.starts_with('é') && t.len() % 2 == 0);
+        assert!(s[..3000].ends_with(&t[..c]), "the caret keeps its place");
+        assert!(a <= c && t[a..c].len() == 1000, "the selection is kept");
     }
 }

@@ -11,7 +11,7 @@ pub mod theme;
 pub mod widgets;
 
 use crate::color::Color;
-use crate::event::{Cursor, Event, Key, KeyEvent, PointerEvent, PointerKind};
+use crate::event::{Cursor, Event, ImeEvent, ImeState, Key, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Rect, Size};
 use crate::render::{DisplayList, FxHasher, Painter};
 use crate::text::Fonts;
@@ -262,9 +262,15 @@ pub trait Widget<M> {
     fn access(&self, _cx: &AccessCx) -> Access {
         Access::default()
     }
+    /// For a focused text field, what an input method needs to know, with
+    /// the caret relative to the widget (the tree fills in `id`).
+    fn ime(&self, _cx: &AccessCx) -> Option<ImeState> {
+        None
+    }
 }
 
-/// Context for [`Widget::access`]: the widget's persistent state.
+/// Context for [`Widget::access`] and [`Widget::ime`]: the widget's
+/// persistent state.
 pub struct AccessCx<'a> {
     store: &'a StateStore,
     id: WidgetId,
@@ -859,6 +865,29 @@ impl<M> UiTree<M> {
         out
     }
 
+    /// Send an input method's change to the focused widget.
+    pub fn ime(&mut self, ev: ImeEvent, env: &mut Env) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut focus = FocusChange::None;
+        if let Some(f) = self.focus {
+            self.deliver(f, &Event::Ime(ev), env, &mut out, &mut focus);
+        }
+        self.apply_focus(focus, env, &mut out);
+        self.absorb_requests();
+        out
+    }
+
+    /// What the input method should know: the focused widget's text field,
+    /// if it has one, with the caret in window coordinates.
+    pub fn ime_state(&self) -> Option<ImeState> {
+        let id = self.focus?;
+        let el = find(self.root.as_ref()?, id)?;
+        let mut st = el.widget.ime(&AccessCx { store: &self.store, id })?;
+        st.id = id;
+        st.caret = st.caret.translate(self.info.get(&id)?.rect.origin());
+        Some(st)
+    }
+
     /// Deliver a widget timer.
     pub fn timer(&mut self, id: WidgetId, token: u64, env: &mut Env) -> Vec<M> {
         let mut out = Vec::new();
@@ -1046,6 +1075,13 @@ fn hit<M>(el: &Element<M>, origin: Point, p: Point, clip: Rect, path: &mut Vec<W
         return true;
     }
     false
+}
+
+fn find<M>(el: &Element<M>, id: WidgetId) -> Option<&Element<M>> {
+    if el.id == id {
+        return Some(el);
+    }
+    el.widget.children().iter().find_map(|c| find(c, id))
 }
 
 fn find_mut<M>(el: &mut Element<M>, id: WidgetId) -> Option<&mut Element<M>> {

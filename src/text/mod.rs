@@ -1,6 +1,10 @@
 //! Fonts, text layout and glyph rasterization.
 
+pub mod bidi;
+pub mod segment;
 pub mod ttf;
+pub mod unicode;
+pub(crate) mod unicode_data;
 
 use crate::geom::{Point, Size};
 use crate::render::raster::rasterize_mask;

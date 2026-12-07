@@ -1,4 +1,5 @@
-//! TrueType font parser: cmap, metrics, kerning and `glyf` outlines.
+//! OpenType font parser: cmap, metrics, kerning, and `glyf`, `CFF ` and
+//! `CFF2` outlines.
 //!
 //! Font files are untrusted input: every read is bounds-checked and a broken
 //! table degrades to "glyph missing" instead of panicking.
@@ -17,7 +18,7 @@ pub enum FontError {
 impl std::fmt::Display for FontError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FontError::NotTrueType => write!(f, "not a TrueType font (CFF outlines are not supported)"),
+            FontError::NotTrueType => write!(f, "not an OpenType font"),
             FontError::MissingTable(t) => write!(f, "font has no '{t}' table"),
             FontError::Malformed(t) => write!(f, "malformed '{t}' table"),
         }
@@ -79,6 +80,10 @@ pub struct Font {
     kern: HashMap<u32, i16>,
     /// Offsets of the OpenType layout tables (0 when absent).
     pub(crate) ot: super::ot::Tables,
+    /// CFF or CFF2 outlines, used instead of `glyf`.
+    cff: Option<super::cff::Cff>,
+    /// `HVAR` advance deltas at the instance, with the advance width map.
+    hvar: Option<(super::var::Store, Option<usize>)>,
     /// Shaping plans already built, by script and direction.
     pub(crate) plans: std::sync::Mutex<HashMap<(super::unicode::Script, bool), std::sync::Arc<super::shape::ShapePlan>>>,
 }
@@ -123,7 +128,7 @@ impl Font {
             base = r.u32(12 + 4 * index as usize).ok_or(FontError::Malformed("ttcf"))? as usize;
         }
         let ver = r.u32(base).ok_or(FontError::NotTrueType)?;
-        if ver != 0x0001_0000 && ver != u32::from_be_bytes(*b"true") {
+        if ver != 0x0001_0000 && ver != u32::from_be_bytes(*b"true") && ver != u32::from_be_bytes(*b"OTTO") {
             return Err(FontError::NotTrueType);
         }
         let table = |t: &'static [u8; 4], name: &'static str| find_table(r, base, t).ok_or(FontError::MissingTable(name));
@@ -131,9 +136,30 @@ impl Font {
         let (maxp, _) = table(b"maxp", "maxp")?;
         let (hhea, _) = table(b"hhea", "hhea")?;
         let (hmtx, _) = table(b"hmtx", "hmtx")?;
-        let (loca, _) = table(b"loca", "loca")?;
-        let (glyf, glyf_len) = table(b"glyf", "glyf")?;
         let (cmap, _) = table(b"cmap", "cmap")?;
+        // CFF2 fonts are variable: use the regular (wght 400) instance.
+        // `glyf` fonts stay at their default, as `gvar` is not applied.
+        let d = super::ot::Data(bytes);
+        let at = |t: &[u8; 4]| find_table(r, base, t).map(|(o, _)| o);
+        let coords = match (at(b"CFF2"), at(b"fvar")) {
+            (Some(_), Some(fvar)) => super::var::instance(d, fvar, at(b"avar"), &[(*b"wght", 400.0)]),
+            _ => Vec::new(),
+        };
+        let cff = match (at(b"CFF2"), at(b"CFF ")) {
+            (Some(o), _) => Some(super::cff::Cff::parse(d, o, true, &coords).ok_or(FontError::Malformed("CFF2"))?),
+            (None, Some(o)) => Some(super::cff::Cff::parse(d, o, false, &coords).ok_or(FontError::Malformed("CFF"))?),
+            _ => None,
+        };
+        let ((loca, _), (glyf, glyf_len)) = match cff {
+            Some(_) => ((0, 0), (0, 0)),
+            None => (table(b"loca", "loca")?, table(b"glyf", "glyf")?),
+        };
+        let hvar = match at(b"HVAR") {
+            Some(h) if coords.iter().any(|&c| c != 0) => {
+                d.off32(h, h + 4).and_then(|s| super::var::Store::new(d, s, &coords)).map(|s| (s, d.off32(h, h + 8)))
+            }
+            _ => None,
+        };
         let m = |what: &'static str| FontError::Malformed(what);
 
         let units_per_em = r.u16(head + 18).ok_or(m("head"))?.max(16) as f32;
@@ -180,8 +206,7 @@ impl Font {
         if let Some((k, _)) = find_table(r, base, b"kern") {
             parse_kern(r, k, &mut kern);
         }
-        let at = |t: &[u8; 4]| find_table(r, base, t).map_or(0, |(o, _)| o);
-        let ot = super::ot::Tables { gdef: at(b"GDEF"), gsub: at(b"GSUB"), gpos: at(b"GPOS") };
+        let ot = super::ot::Tables { gdef: at(b"GDEF").unwrap_or(0), gsub: at(b"GSUB").unwrap_or(0), gpos: at(b"GPOS").unwrap_or(0) };
 
         Ok(Font {
             data: Cow::Borrowed(&[]),
@@ -197,6 +222,8 @@ impl Font {
             cmap,
             kern,
             ot,
+            cff,
+            hvar,
             plans: Default::default(),
         })
     }
@@ -283,7 +310,15 @@ impl Font {
     /// Advance width in font units.
     pub fn advance(&self, g: u16) -> f32 {
         let i = g.min(self.num_hmetrics - 1) as usize;
-        self.r().u16(self.hmtx + i * 4).unwrap_or(0) as f32
+        let a = self.r().u16(self.hmtx + i * 4).unwrap_or(0) as f32;
+        match &self.hvar {
+            Some((store, map)) => {
+                let d = super::ot::Data(&self.data);
+                let (outer, inner) = super::var::map_index(d, *map, g);
+                (a + store.delta(d, outer, inner).round()).max(0.0)
+            }
+            None => a,
+        }
     }
 
     /// Kerning adjustment between two glyphs in font units.
@@ -316,6 +351,9 @@ impl Font {
     }
 
     fn outline_into(&self, g: u16, m: [f32; 6], path: &mut Path, depth: u32) -> Option<()> {
+        if let Some(cff) = &self.cff {
+            return cff.outline(super::ot::Data(&self.data), g, path);
+        }
         if depth > 8 {
             return None;
         }

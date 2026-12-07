@@ -56,27 +56,6 @@ unsafe extern "C" {
     fn NSAccessibilityPostNotification(element: Id, notification: Id);
 }
 
-// TEMPORARY diagnostics for CI (WISP_ACCESS_LOG=1); to be removed.
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn sel_getName(s: Sel) -> *const std::ffi::c_char;
-}
-fn log_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WISP_ACCESS_LOG").is_some())
-}
-macro_rules! log {
-    ($($t:tt)*) => {
-        if log_on() {
-            eprintln!($($t)*);
-        }
-    };
-}
-fn sel_name(s: Sel) -> String {
-    // SAFETY: a live selector; its name is a static string.
-    unsafe { CStr::from_ptr(sel_getName(s)).to_string_lossy().into_owned() }
-}
-
 /// What the backend keeps for all windows.
 #[derive(Default)]
 pub(super) struct State {
@@ -217,9 +196,7 @@ pub(super) fn view_methods(c: &mut ClassBuilder) {
 extern "C" fn view_children(this: Id, _sel: Sel) -> Id {
     asked();
     let ids = with_win(this, |w, _| w.access.tree.as_ref().map(|t| t.children.clone())).flatten().unwrap_or_default();
-    let a = elements(this, &ids);
-    log!("access: view children: {} ids, array {:?}, count {}", ids.len(), a, array_items(a).len());
-    a
+    elements(this, &ids)
 }
 
 extern "C" fn view_focused(this: Id, _sel: Sel) -> Id {
@@ -320,18 +297,13 @@ fn element_class() -> Id {
 }
 
 extern "C" fn el_is_element(this: Id, _sel: Sel) -> Bool {
-    let r = node(this, |a| format!("{:?} {:?}", a.role, a.name));
-    log!("access: {this:?} isAccessibilityElement {r:?}");
-    yes_no(r.is_some())
+    yes_no(node(this, |_| ()).is_some())
 }
 
 /// Which of its methods AppKit offers clients, by role: AppKit lists an
 /// element's attributes and actions from the methods it has.
 extern "C" fn el_allowed(this: Id, _sel: Sel, s: Sel) -> Bool {
-    let Some((role, text, range, focusable)) = read(this, |_, _, _, n| (n.access.role, n.access.text.is_some(), n.access.value.is_some(), n.focusable)) else {
-        log!("access: {this:?} allowed {} -> NO (no node)", sel_name(s));
-        return NO;
-    };
+    let Some((role, text, range, focusable)) = read(this, |_, _, _, n| (n.access.role, n.access.text.is_some(), n.access.value.is_some(), n.focusable)) else { return NO };
     let is = |name: &CStr| sel(name) == s;
     let ok = if is(c"accessibilityPerformPress") {
         matches!(role, Role::Button | Role::CheckBox | Role::Switch | Role::RadioButton)
@@ -346,7 +318,6 @@ extern "C" fn el_allowed(this: Id, _sel: Sel, s: Sel) -> Bool {
     } else {
         true
     };
-    log!("access: {this:?} {role:?} allowed {} -> {ok}", sel_name(s));
     yes_no(ok)
 }
 
@@ -384,9 +355,7 @@ fn subrole_of(a: &Access) -> Id {
 }
 
 extern "C" fn el_role(this: Id, _sel: Sel) -> Id {
-    let r = node(this, role_of).unwrap_or(NIL);
-    log!("access: {this:?} role {}", rust_string(r));
-    r
+    node(this, role_of).unwrap_or(NIL)
 }
 
 extern "C" fn el_subrole(this: Id, _sel: Sel) -> Id {
@@ -494,16 +463,13 @@ extern "C" fn el_max(this: Id, _sel: Sel) -> Id {
 }
 
 extern "C" fn el_frame(this: Id, _sel: Sel) -> NSRect {
-    let r = match read(this, |v, _, _, n| (v, n.bounds)) {
+    match read(this, |v, _, _, n| (v, n.bounds)) {
         Some((view, b)) => screen_rect(view, b),
         None => NSRect::default(),
-    };
-    log!("access: {this:?} frame {r:?}");
-    r
+    }
 }
 
 extern "C" fn el_parent(this: Id, _sel: Sel) -> Id {
-    log!("access: {this:?} parent");
     match read(this, |v, _, _, n| (v, n.parent)) {
         Some((view, Some(p))) => element(view, p),
         Some((view, None)) => above(view),
@@ -745,7 +711,6 @@ fn diff(old: &AccessTree, new: &AccessTree) -> Vec<Note> {
 
 /// Take window `view`'s new tree and tell clients what changed.
 pub(super) fn update(view: Id, tree: AccessTree) {
-    log!("access: update with {} nodes, {} top-level", tree.nodes.len(), tree.children.len());
     let Some((notes, gone)) = with_win(view, |w, _| {
         let old = w.access.tree.take().unwrap_or_default();
         let notes = diff(&old, &tree);

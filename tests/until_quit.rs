@@ -65,3 +65,49 @@ fn the_loop_runs_without_wisp_windows_until_the_app_quits() {
     run_until_quit_with(app, &mut backend).unwrap();
     assert_eq!(*log.lock().unwrap(), ["init", "OpenOne", "CloseIt", "FromAnotherThread", "Done"]);
 }
+
+/// On a real backend, a message the app sends from its own thread is
+/// handled at once, not when some later event wakes the loop. (Windows'
+/// pump used to take the wake such a message posts, and the wait after it
+/// then slept until the next timer.)
+#[cfg(windows)]
+#[test]
+fn a_message_sent_from_the_apps_own_thread_is_not_left_waiting() {
+    use std::time::Instant;
+
+    enum Note {
+        Sent,
+        TooLate,
+    }
+
+    struct SelfSend {
+        started: Instant,
+        took: Arc<Mutex<Option<Duration>>>,
+    }
+
+    impl App for SelfSend {
+        type Message = Note;
+
+        fn init(&mut self, cx: &mut Ctx<Note>) {
+            cx.after(Duration::from_secs(30), Note::TooLate);
+            self.started = Instant::now();
+            cx.proxy().send(Note::Sent);
+        }
+
+        fn update(&mut self, msg: Note, cx: &mut Ctx<Note>) {
+            if let Note::Sent = msg {
+                *self.took.lock().unwrap() = Some(self.started.elapsed());
+            }
+            cx.quit();
+        }
+
+        fn view(&self, _window: WindowId) -> Element<Note> {
+            text("").into()
+        }
+    }
+
+    let took = Arc::new(Mutex::new(None));
+    wisp::run_until_quit(SelfSend { started: Instant::now(), took: took.clone() }).unwrap();
+    let took = took.lock().unwrap().expect("the timer came first: the message was left waiting");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}

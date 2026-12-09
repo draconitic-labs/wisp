@@ -214,8 +214,9 @@ app as an event on the main thread.
 
 ### Desktop services
 
-`desktop.rs` offers notifications, file dialogs and opening URIs. The
-calls block, so apps run them with `Ctx::spawn`.
+`desktop.rs` offers notifications, file dialogs, opening URIs and showing a
+file in the file manager (`reveal`). The calls block, so apps run them with
+`Ctx::spawn`.
 
 - **Linux** (`desktop/linux.rs`): `linux/dbus.rs` is a D-Bus client (SASL
   `EXTERNAL` authentication, the binary marshalling format with every
@@ -223,13 +224,17 @@ calls block, so apps run them with `Ctx::spawn`.
   dialogs and opening URIs go through the XDG desktop portal, which also
   works inside Flatpak, and notifications to the notification server.
   `wisp::dbus` is public, so apps can reach other services directly.
+  `reveal` asks the file manager's `org.freedesktop.FileManager1` service,
+  and opens the containing folder when no file manager offers it.
 - **Windows** (`desktop/windows.rs`): the Common Item Dialog on a thread of
-  its own, `ShellExecuteW`, and a balloon from a notification-area icon.
+  its own, `ShellExecuteW`, `SHOpenFolderAndSelectItems`, and a balloon
+  from a notification-area icon.
 - **macOS** (`desktop/macos.rs`): AppKit's open and save panels, shown on
   the main thread (modal there, and modeless when asked for from another
   thread, whose caller waits for the panel's completion handler), Launch
-  Services, and AppleScript's `display notification`, since notifications
-  of an app's own need it bundled and signed.
+  Services, `NSWorkspace` for `reveal`, and AppleScript's `display
+  notification`, since notifications of an app's own need it bundled and
+  signed.
 
 ## Unsafe code
 
@@ -255,6 +260,17 @@ depth and array sizes.
 - **One-off drawing** uses `canvas(|cx, size| ...)` with the full painter:
   paths, gradients, images, text, shadows and clips.
 - **Other desktop services** on Linux go through `wisp::dbus::Connection`.
+- **Add-ons** are crates outside wisp that bring what wisp leaves out, such
+  as a webview, with whatever dependencies they need; wisp itself stays at
+  none. `wisp::ext` gives them what they need from the runtime:
+  `run_until_quit` runs an app that starts without a wisp window and ends
+  only when it quits, since its windows may all be an add-on's; on Linux,
+  `add_loop_source` puts the add-on's file descriptors (another library's
+  main loop) into wisp's `poll`, and the backends poll on every turn, even
+  with events waiting, so a source is never starved; and `Proxy` carries
+  the add-on's events into `update` as the app's own messages. On Windows
+  and macOS no loop hook is needed, because wisp's loop already serves
+  every message and run-loop source of its thread.
 - **New platforms** implement `Backend`. Any system that can show a CPU
   buffer in a window fits this shape; the Windows and macOS backends show
   how a port looks when the window system is reachable only through its

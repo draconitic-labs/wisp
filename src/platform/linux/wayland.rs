@@ -1545,7 +1545,9 @@ impl Backend for Wayland {
 
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
         self.conn.flush()?;
-        if self.events.is_empty() {
+        // Poll even with events waiting, without sleeping, so that add-ons'
+        // loop sources (crate::ext) are served on every turn.
+        {
             let now = Instant::now();
             let mut deadline = timeout.map(|t| now + t);
             if let Some(rp) = &self.repeat {
@@ -1555,8 +1557,9 @@ impl Backend for Wayland {
                 None => -1,
                 Some(d) => d.saturating_duration_since(now).as_millis().div_ceil(1).min(i32::MAX as u128) as i32,
             };
+            let ms = if self.events.is_empty() { ms } else { 0 };
             let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }, PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, ms)?;
+            crate::ext::poll(&mut p, ms)?;
             if p[0].revents != 0 {
                 self.conn.read()?;
             }

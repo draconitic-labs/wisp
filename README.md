@@ -129,11 +129,14 @@ timings and the number of pixels redrawn, so you can check them yourself.
   `Ctx::spawn` background tasks, `Proxy` for sending messages from any
   thread, light and dark themes.
 - **Desktop integration** (`wisp::desktop`): notifications, native
-  open/save dialogs and opening URLs. On Linux these go over D-Bus to the
+  open/save dialogs, opening URLs and showing a file in the file manager. On Linux these go over D-Bus to the
   XDG desktop portal (which works in Flatpak) and the notification server,
   and `wisp::dbus` gives low-level access to any other service; on Windows
   through the shell; on macOS through AppKit's panels, Launch Services and
   AppleScript.
+- **Add-ons**: crates outside wisp can add what it leaves out, such as a
+  webview, and share its event loop through `wisp::ext`. wisp itself keeps
+  no dependencies; an add-on brings its own.
 - **Testing**: `Headless` runs any app without a display. You can inject
   clicks and typing, read pixels and damage, read the accessibility tree,
   and save PNGs. The repository's tests use it. CI also drives the real

@@ -141,6 +141,41 @@ pub fn open_uri(uri: &str) -> io::Result<()> {
     std::process::Command::new("xdg-open").arg(uri).stdin(std::process::Stdio::null()).spawn().map(|_| ())
 }
 
+/// Show `path` in the file manager, selected in its folder: through the
+/// file manager's D-Bus service (`org.freedesktop.FileManager1`), and when
+/// no file manager offers it, by opening the folder that holds `path`.
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    if let Ok(mut c) = Connection::session() {
+        let m = Message::call(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowItems",
+            vec![Value::Array("s".into(), vec![Value::str(path_to_file_uri(&path))]), Value::str("")],
+        );
+        if c.call(m, CALL_TIMEOUT).is_ok() {
+            return Ok(());
+        }
+    }
+    let folder = if path.is_dir() { path.as_path() } else { path.parent().unwrap_or(&path) };
+    open_uri(&path_to_file_uri(folder))
+}
+
+/// `/a b` → `file:///a%20b`, for an absolute path.
+fn path_to_file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
 /// `file:///a%20b` → `/a b`.
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
@@ -159,6 +194,15 @@ mod tests {
         assert_eq!(file_uri_to_path("file://host/x"), Some(PathBuf::from("/x")));
         assert_eq!(file_uri_to_path("http://x/y"), None);
         assert_eq!(file_uri_to_path("file:///caf%C3%A9%2"), Some(PathBuf::from("/café%2")));
+    }
+
+    #[test]
+    fn paths_become_file_uris_and_back() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a b/caf\xc3\xa9 #1?/x%y\xff"));
+        let uri = path_to_file_uri(odd);
+        assert_eq!(uri, "file:///tmp/a%20b/caf%C3%A9%20%231%3F/x%25y%FF");
+        assert_eq!(file_uri_to_path(&uri).as_deref(), Some(odd));
     }
 
     #[test]

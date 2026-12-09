@@ -5,6 +5,7 @@ pub mod color;
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod desktop;
 pub mod event;
+pub mod ext;
 pub mod geom;
 pub mod image;
 pub mod platform;
@@ -15,7 +16,7 @@ pub mod ui;
 pub use color::Color;
 pub use geom::{IRect, Insets, Point, Radii, Rect, Size};
 
-pub use app::{App, Ctx, Headless, Proxy, WindowId, run};
+pub use app::{App, Ctx, Headless, Proxy, WindowId, run, run_until_quit};
 pub use platform::WindowOptions;
 /// Low-level D-Bus client for desktop services wisp does not wrap yet.
 #[cfg(target_os = "linux")]
@@ -23,7 +24,7 @@ pub use platform::linux::dbus;
 
 /// Everything an app usually needs: `use wisp::prelude::*;`
 pub mod prelude {
-    pub use crate::app::{App, Ctx, Headless, Proxy, WindowId, run};
+    pub use crate::app::{App, Ctx, Headless, Proxy, WindowId, run, run_until_quit};
     pub use crate::color::Color;
     pub use crate::event::{DragData, DragKind, Key, KeyEvent, Modifiers};
     pub use crate::geom::{Insets, Point, Radii, Rect, Size};

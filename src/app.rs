@@ -194,8 +194,10 @@ impl<A: App> Core<A> {
         }
     }
 
-    fn init(&mut self, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
-        self.open_window(WindowId::MAIN, opts, backend)?;
+    fn init(&mut self, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
+        if let Some(opts) = first {
+            self.open_window(WindowId::MAIN, opts, backend)?;
+        }
         let mut cmds = std::mem::take(&mut self.commands);
         let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
         self.app.init(&mut cx);
@@ -626,16 +628,40 @@ pub fn run<A: App>(app: A, opts: WindowOptions) -> std::io::Result<()> {
 
 /// Run with a specific backend.
 pub fn run_with<A: App>(app: A, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
+    run_loop(app, Some(opts), backend)
+}
+
+/// Run an app that starts with no wisp window, until it calls [`Ctx::quit`].
+///
+/// For apps whose windows come from an add-on (see [`crate::ext`]), such as
+/// a webview: the loop keeps running while no wisp window is open, so the
+/// app decides when it is done. [`App::init`] runs first. Windows opened
+/// with [`Ctx::open_window`] work as in [`run`]; there is no
+/// [`WindowId::MAIN`] unless the app opens one.
+pub fn run_until_quit<A: App>(app: A) -> std::io::Result<()> {
+    let mut backend = crate::platform::default_backend()?;
+    run_until_quit_with(app, backend.as_mut())
+}
+
+/// [`run_until_quit`] with a specific backend.
+pub fn run_until_quit_with<A: App>(app: A, backend: &mut dyn Backend) -> std::io::Result<()> {
+    run_loop(app, None, backend)
+}
+
+/// The event loop. With a first window it ends when the last window closes;
+/// without one, only on [`Ctx::quit`].
+fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
     let fonts = Fonts::system();
     if !fonts.has_fonts() {
         eprintln!("wisp: no TrueType fonts found; text will be invisible (set WISP_FONT=/path/to/font.ttf)");
     }
+    let until_quit = first.is_none();
     let mut core = Core::new(app, fonts, backend.waker());
-    core.init(opts, backend)?;
+    core.init(first, backend)?;
     let mut events = Vec::new();
     loop {
         core.process_commands(backend);
-        if core.quit || core.wins.is_empty() {
+        if core.quit || (core.wins.is_empty() && !until_quit) {
             return Ok(());
         }
         core.update_windows(backend);
@@ -657,7 +683,7 @@ impl<A: App> Headless<A> {
     pub fn new(app: A, opts: WindowOptions, scale: f32) -> Self {
         let mut backend = crate::platform::headless::HeadlessBackend::new(scale);
         let mut core = Core::new(app, Fonts::system(), Arc::new(|| {}));
-        core.init(opts, &mut backend).expect("headless window creation cannot fail");
+        core.init(Some(opts), &mut backend).expect("headless window creation cannot fail");
         let mut h = Headless { core, backend };
         h.settle();
         h

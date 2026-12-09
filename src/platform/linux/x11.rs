@@ -1552,7 +1552,9 @@ impl Backend for X11 {
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
         self.flush()?;
         self.drain()?;
-        if self.events.is_empty() {
+        // Poll even with events waiting, without sleeping, so that add-ons'
+        // loop sources (crate::ext) are served on every turn.
+        {
             let now = Instant::now();
             let mut deadline = timeout.map(|t| now + t);
             for w in self.wins.values() {
@@ -1565,6 +1567,7 @@ impl Backend for X11 {
                 deadline = Some(deadline.map_or(d, |x| x.min(d)));
             }
             let ms = deadline.map(|d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32).unwrap_or(-1);
+            let ms = if self.events.is_empty() { ms } else { 0 };
             // IBus's socket is polled only when IBus is in use.
             let ibus_fd = self.ibus.as_ref().map_or(-1, |ib| ib.fd());
             let mut p = [
@@ -1572,7 +1575,7 @@ impl Backend for X11 {
                 PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 },
                 PollFd { fd: ibus_fd, events: POLLIN, revents: 0 },
             ];
-            sys::poll_fds(&mut p, ms)?;
+            crate::ext::poll(&mut p, ms)?;
             if p[0].revents != 0 {
                 self.read_some()?;
             }

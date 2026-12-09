@@ -23,7 +23,9 @@ struct MsgHdr {
     flags: i32,
 }
 
+/// One entry of `poll(2)`'s array: the same layout as C's `struct pollfd`.
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PollFd {
     pub fd: i32,
     pub events: i16,

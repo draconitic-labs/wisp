@@ -298,6 +298,23 @@ unsafe fn allow(p: Id, exts: &[String]) {
     }
 }
 
+/// Show `path` in the Finder, selected in its folder.
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    if !path.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no such file: {}", path.display())));
+    }
+    let _pool = Pool::new();
+    let url = file_url(&path, path.is_dir()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a usable path"))?;
+    // SAFETY: the shared workspace is a singleton; the URL and the array are
+    // autoreleased into the pool above, which outlives the call.
+    unsafe {
+        let workspace: Id = send!(class(c"NSWorkspace"), c"sharedWorkspace");
+        call!(workspace, c"activateFileViewerSelectingURLs:", ns_array(&[url]));
+    }
+    Ok(())
+}
+
 /// A file URL for a path, autoreleased.
 fn file_url(p: &Path, directory: bool) -> Option<Id> {
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;

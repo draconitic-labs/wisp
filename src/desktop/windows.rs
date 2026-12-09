@@ -151,6 +151,9 @@ unsafe extern "system" {
     fn SHCreateItemFromParsingName(path: *const u16, bc: Unk, iid: *const GUID, out: *mut Unk) -> HRESULT;
     fn ShellExecuteW(hwnd: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
     fn Shell_NotifyIconW(msg: u32, data: *mut NOTIFYICONDATAW) -> BOOL;
+    fn ILCreateFromPathW(path: *const u16) -> *mut c_void;
+    fn ILFree(list: *mut c_void);
+    fn SHOpenFolderAndSelectItems(folder: *const c_void, count: u32, items: *const *const c_void, flags: u32) -> HRESULT;
 }
 
 fn check(hr: HRESULT) -> io::Result<()> {
@@ -322,6 +325,24 @@ pub fn open_uri(uri: &str) -> io::Result<()> {
             1..=25 => Err(io::Error::from_raw_os_error(r as i32)),
             _ => Err(io::Error::other(format!("ShellExecute failed with code {r}"))),
         }
+    })
+}
+
+/// Show `path` in File Explorer, selected in its folder.
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let path = wide_path(&std::path::absolute(path)?);
+    on_sta(move || {
+        // SAFETY: `path` is NUL-terminated and lives for the call.
+        let item = unsafe { ILCreateFromPathW(path.as_ptr()) };
+        if item.is_null() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such file or folder"));
+        }
+        // SAFETY: with no child items, `item` names the one item to select
+        // in its parent folder (the function's documented contract).
+        let hr = unsafe { SHOpenFolderAndSelectItems(item, 0, null(), 0) };
+        // SAFETY: allocated by ILCreateFromPathW above and not used after.
+        unsafe { ILFree(item) };
+        check(hr)
     })
 }
 

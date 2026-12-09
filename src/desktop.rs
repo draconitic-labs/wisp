@@ -1,5 +1,6 @@
-//! Desktop integration: notifications, the system's file dialogs and
-//! opening links with the user's preferred applications.
+//! Desktop integration: notifications, the system's file dialogs, opening
+//! links with the user's preferred applications, and showing a file in the
+//! file manager.
 //!
 //! On Linux these go through standard D-Bus services: notifications
 //! (`org.freedesktop.Notifications`), file dialogs and URI opening (XDG
@@ -28,15 +29,15 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{notify, open_uri};
+pub use linux::{notify, open_uri, reveal};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{notify, open_uri};
+pub use windows::{notify, open_uri, reveal};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{notify, open_uri};
+pub use macos::{notify, open_uri, reveal};
 
 use std::path::PathBuf;
 

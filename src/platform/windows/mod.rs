@@ -44,6 +44,10 @@ struct Shared {
     events: Vec<PlatformEvent>,
     /// The app's drag is under way (on its own thread).
     dragging: bool,
+    /// A wake arrived since the last wait. The pump that starts a wait can
+    /// take a wake posted just before (by a message sent from this thread),
+    /// and the wait must not then sleep past it.
+    woken: bool,
 }
 
 struct Win {
@@ -533,7 +537,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(0)
         }
         WM_IME_CHAR => Some(0),
-        WM_WAKE => Some(0),
+        WM_WAKE => {
+            with(|s| s.woken = true);
+            Some(0)
+        }
         WM_GETOBJECT => Some(uia::get_object(hwnd, wp, lp)),
         WM_DESTROY => {
             uia::destroyed(hwnd);
@@ -806,7 +813,7 @@ impl Backend for Windows {
 
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
         self.pump();
-        if with(|s| s.events.is_empty()) && !uia::pending() {
+        if with(|s| s.events.is_empty() && !std::mem::take(&mut s.woken)) && !uia::pending() {
             let now = Instant::now();
             let mut deadline = timeout.map(|t| now + t);
             with(|s| {
@@ -818,6 +825,7 @@ impl Backend for Windows {
             wait_for_messages(ms);
             self.pump();
         }
+        with(|s| s.woken = false);
         let now = Instant::now();
         with(|s| {
             for (hwnd, w) in s.wins.iter_mut() {

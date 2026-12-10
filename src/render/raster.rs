@@ -435,6 +435,22 @@ impl Target<'_> {
         let op = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let (kx, ky) = (sw as f32 / r.w, sh as f32 / r.h);
         let aligned = (kx - 1.0).abs() < 1e-4 && (ky - 1.0).abs() < 1e-4 && r.x.fract() == 0.0 && r.y.fract() == 0.0;
+        let (ox, oy) = (r.x as i32, r.y as i32);
+        if aligned && radii.is_zero() && op == 255 && b.x >= ox && b.y >= oy && b.right() <= ox + sw && b.bottom() <= oy + sh {
+            // Unscaled, square-cornered and at full opacity: every pixel is
+            // fully covered, so each row is a straight source-over of the
+            // source row (a copy where the source is opaque). A full-window
+            // image redrawn every frame, such as an animation, stays cheap.
+            for y in b.y..b.bottom() {
+                let from = ((y - oy) * sw + (b.x - ox)) as usize;
+                let to = y as usize * self.stride + b.x as usize;
+                let src_row = &src[from..from + b.w as usize];
+                for (d, &p) in self.data[to..to + b.w as usize].iter_mut().zip(src_row) {
+                    *d = blend(*d, p);
+                }
+            }
+            return;
+        }
         s.row.resize(b.w as usize, 0.0);
         for y in b.y..b.bottom() {
             let row_cov = &mut s.row[..b.w as usize];
@@ -650,6 +666,33 @@ mod tests {
 
     fn alpha(t: &Target, x: i32, y: i32) -> u32 {
         t.data[(y * t.width + x) as usize] >> 24
+    }
+
+    #[test]
+    fn an_aligned_opaque_image_is_a_source_over_of_its_rows() {
+        // Opaque, translucent and clear premultiplied pixels, drawn unscaled
+        // and partly clipped over a background: inside, each pixel is the
+        // source over the background; outside, nothing changes.
+        let (w, h, sw, sh) = (12, 9, 7, 5);
+        let src: Vec<u32> = (0..sw * sh)
+            .map(|i| match i % 3 {
+                0 => 0xff10_2030 + i as u32,
+                1 => 0x8040_2010,
+                _ => 0,
+            })
+            .collect();
+        let mut buf = vec![0xff33_4455; (w * h) as usize];
+        let mut t = target(&mut buf, w, h);
+        t.clip = IRect::new(0, 0, 8, 9);
+        let mut s = Scratch::default();
+        t.draw_image(&src, sw, sh, Rect::new(3.0, 2.0, sw as f32, sh as f32), Radii::ZERO, 1.0, &mut s);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (3..8).contains(&x) && (2..2 + sh).contains(&y);
+                let expected = if inside { blend(0xff33_4455, src[((y - 2) * sw + x - 3) as usize]) } else { 0xff33_4455 };
+                assert_eq!(t.data[(y * w + x) as usize], expected, "pixel {x},{y}");
+            }
+        }
     }
 
     #[test]

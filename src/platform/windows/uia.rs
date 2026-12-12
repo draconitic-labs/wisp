@@ -256,6 +256,8 @@ unsafe extern "system" {
     fn SysFreeString(s: BSTR);
     fn SysStringLen(s: BSTR) -> u32;
     fn SafeArrayCreateVector(vt: u16, lower: i32, n: u32) -> SAFEARRAY;
+    #[cfg(test)]
+    fn SafeArrayDestroy(sa: SAFEARRAY) -> HRESULT;
     fn SafeArrayPutElement(sa: SAFEARRAY, index: *const i32, v: *const c_void) -> HRESULT;
 }
 
@@ -1516,6 +1518,7 @@ mod tests {
     }
 
     fn read_bstr(b: BSTR) -> String {
+        assert!(!b.is_null());
         // SAFETY: `b` is a BSTR the caller owns, freed here.
         unsafe {
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(b, SysStringLen(b) as usize));
@@ -1537,20 +1540,28 @@ mod tests {
         let mut p = null_mut();
         let qi = |o: Unk, iid: &GUID, p: &mut Unk| unsafe { (vtbl::<IUnknownVtbl>(o).query_interface)(o, iid, p) };
         assert_eq!(qi(root, &IID_FRAGMENT_ROOT, &mut p), S_OK);
+        assert!(!p.is_null());
         unsafe { release(p) };
         assert_eq!(qi(root, &IID_INVOKE, &mut p), E_NOINTERFACE);
+        assert!(p.is_null());
         assert_eq!(qi(root, &IID_FRAGMENT, &mut p), S_OK);
+        assert!(!p.is_null());
         let frag = p;
-        let nav = |o: Unk, dir: i32| {
+        let try_nav = |o: Unk, dir: i32| {
             let mut p = null_mut();
             assert_eq!(unsafe { (vtbl::<FragmentVtbl>(o).navigate)(o, dir, &mut p) }, S_OK);
+            p
+        };
+        let nav = |o, dir| {
+            let p = try_nav(o, dir);
+            assert!(!p.is_null());
             p
         };
         let id_of = |o: Unk| unsafe { el::<FRAGMENT>(o) }.id;
         let simple = |o: Unk| {
             let mut p = null_mut();
             assert_eq!(qi(o, &IID_SIMPLE, &mut p), S_OK);
-            unsafe { release(p) };
+            assert!(!p.is_null());
             p
         };
         let prop = |o: Unk, id: i32| {
@@ -1558,29 +1569,43 @@ mod tests {
             assert_eq!(unsafe { (vtbl::<SimpleVtbl>(o).property_value)(o, id, &mut v) }, S_OK);
             v
         };
-        let pattern = |o: Unk, id: i32| {
+        let try_pattern = |o: Unk, id: i32| {
             let mut p = null_mut();
             assert_eq!(unsafe { (vtbl::<SimpleVtbl>(o).pattern_provider)(o, id, &mut p) }, S_OK);
+            p
+        };
+        let pattern = |o, id| {
+            let p = try_pattern(o, id);
+            assert!(!p.is_null());
             p
         };
 
         // The window's name and children, in order, and back.
         assert_eq!(read_bstr(prop(root, UIA_NAME).val[0] as BSTR), "Test");
         let ok = nav(frag, NAVIGATE_FIRST_CHILD);
+        let ok_simple = simple(ok);
         assert_eq!(id_of(ok), Some(1));
-        assert_eq!(prop(simple(ok), UIA_CONTROL_TYPE).val[0], UIA_BUTTON as u64);
-        assert_eq!(read_bstr(prop(simple(ok), UIA_NAME).val[0] as BSTR), "OK");
-        assert_eq!(prop(simple(ok), UIA_HAS_KEYBOARD_FOCUS).val[0], 0xFFFF);
-        assert_eq!(id_of(nav(frag, NAVIGATE_LAST_CHILD)), Some(5));
+        assert_eq!(prop(ok_simple, UIA_CONTROL_TYPE).val[0], UIA_BUTTON as u64);
+        assert_eq!(read_bstr(prop(ok_simple, UIA_NAME).val[0] as BSTR), "OK");
+        assert_eq!(prop(ok_simple, UIA_HAS_KEYBOARD_FOCUS).val[0], 0xFFFF);
+        let last = nav(frag, NAVIGATE_LAST_CHILD);
+        assert_eq!(id_of(last), Some(5));
+        unsafe { release(last) };
         let check = nav(ok, NAVIGATE_NEXT_SIBLING);
+        let check_simple = simple(check);
         assert_eq!(id_of(check), Some(2));
-        assert!(nav(ok, NAVIGATE_PREVIOUS_SIBLING).is_null());
-        assert_eq!(id_of(nav(check, NAVIGATE_PARENT)), None);
+        assert!(try_nav(ok, NAVIGATE_PREVIOUS_SIBLING).is_null());
+        let parent = nav(check, NAVIGATE_PARENT);
+        assert_eq!(id_of(parent), None);
+        unsafe { release(parent) };
         let area = nav(check, NAVIGATE_NEXT_SIBLING);
         let field = nav(area, NAVIGATE_LAST_CHILD);
+        let field_simple = simple(field);
         assert_eq!(id_of(field), Some(4));
-        assert_eq!(id_of(nav(field, NAVIGATE_PARENT)), Some(5));
-        assert_eq!(read_bstr(prop(simple(field), UIA_HELP_TEXT).val[0] as BSTR), "Greeting");
+        let field_parent = nav(field, NAVIGATE_PARENT);
+        assert_eq!(id_of(field_parent), Some(5));
+        unsafe { release(field_parent) };
+        assert_eq!(read_bstr(prop(field_simple, UIA_HELP_TEXT).val[0] as BSTR), "Greeting");
 
         // Runtime ids: the root's comes from its window.
         let mut sa = null_mut();
@@ -1588,19 +1613,21 @@ mod tests {
         assert!(sa.is_null());
         assert_eq!(unsafe { (vtbl::<FragmentVtbl>(ok).runtime_id)(ok, &mut sa) }, S_OK);
         assert!(!sa.is_null());
+        assert_eq!(unsafe { SafeArrayDestroy(sa) }, S_OK);
 
         // Patterns: the button invokes, the check box toggles, the slider
         // takes values within its range.
-        assert!(pattern(simple(ok), UIA_TOGGLE_PATTERN).is_null());
-        let inv = pattern(simple(ok), UIA_INVOKE_PATTERN);
+        assert!(try_pattern(ok_simple, UIA_TOGGLE_PATTERN).is_null());
+        let inv = pattern(ok_simple, UIA_INVOKE_PATTERN);
         assert_eq!(unsafe { (vtbl::<InvokeVtbl>(inv).invoke)(inv) }, S_OK);
-        let tog = pattern(simple(check), UIA_TOGGLE_PATTERN);
+        let tog = pattern(check_simple, UIA_TOGGLE_PATTERN);
         let mut state = -1;
         assert_eq!(unsafe { (vtbl::<ToggleVtbl>(tog).state)(tog, &mut state) }, S_OK);
         assert_eq!(state, 0);
         assert_eq!(unsafe { (vtbl::<ToggleVtbl>(tog).toggle)(tog) }, S_OK);
         let slider = nav(area, NAVIGATE_FIRST_CHILD);
-        let rv = pattern(simple(slider), UIA_RANGE_VALUE_PATTERN);
+        let slider_simple = simple(slider);
+        let rv = pattern(slider_simple, UIA_RANGE_VALUE_PATTERN);
         let mut max = 0.0;
         assert_eq!(unsafe { (vtbl::<RangeValueVtbl>(rv).maximum)(rv, &mut max) }, S_OK);
         assert_eq!(max, 10.0);
@@ -1608,9 +1635,10 @@ mod tests {
         assert_eq!(unsafe { (vtbl::<RangeValueVtbl>(rv).set_value)(rv, 70.0) }, E_INVALIDARG);
 
         // Text: the whole, a word, the next word, then select it.
-        let tp = pattern(simple(field), UIA_TEXT_PATTERN);
+        let tp = pattern(field_simple, UIA_TEXT_PATTERN);
         let mut doc = null_mut();
         assert_eq!(unsafe { (vtbl::<TextVtbl>(tp).document_range)(tp, &mut doc) }, S_OK);
+        assert!(!doc.is_null());
         let rt = |r: Unk| {
             let mut b = null_mut();
             assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(r).text)(r, -1, &mut b) }, S_OK);
@@ -1619,6 +1647,7 @@ mod tests {
         assert_eq!(rt(doc), "Hello world");
         let mut word = null_mut();
         assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(doc).clone)(doc, &mut word) }, S_OK);
+        assert!(!word.is_null());
         assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(word).expand)(word, 2) }, S_OK);
         assert_eq!(rt(word), "Hello ");
         let mut moved = 0;
@@ -1641,8 +1670,8 @@ mod tests {
         // A node that is gone says so.
         update(h, AccessTree::default());
         let mut v = VARIANT::new(VT_EMPTY, 0);
-        assert_eq!(unsafe { (vtbl::<SimpleVtbl>(simple(ok)).property_value)(simple(ok), UIA_NAME, &mut v) }, UIA_E_ELEMENTNOTAVAILABLE);
-        for o in [root, frag, ok, check, area, field, slider, inv, tog, rv, tp, doc, word] {
+        assert_eq!(unsafe { (vtbl::<SimpleVtbl>(ok_simple).property_value)(ok_simple, UIA_NAME, &mut v) }, UIA_E_ELEMENTNOTAVAILABLE);
+        for o in [root, frag, ok, ok_simple, check, check_simple, area, field, field_simple, slider, slider_simple, inv, tog, rv, tp, doc, word] {
             unsafe { release(o) };
         }
         destroyed(h);

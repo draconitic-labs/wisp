@@ -5,7 +5,9 @@
 //! Protocols used: core (`wl_compositor`, `wl_shm`, `wl_seat`, `wl_output`,
 //! `wl_data_device_manager`), `xdg_wm_base`, and when offered
 //! `zxdg_decoration_manager_v1`, `wp_fractional_scale_manager_v1` with
-//! `wp_viewporter`, and `wp_cursor_shape_manager_v1`.
+//! `wp_viewporter`, `wp_cursor_shape_manager_v1`, `zwp_text_input_manager_v3`,
+//! and for desktop-shell apps `zwlr_layer_shell_v1` and
+//! `ext_session_lock_manager_v1`.
 
 use super::cursor;
 use super::dnd;
@@ -13,7 +15,7 @@ use super::keys::{self, Keymap, ModState};
 use super::sys::{self, Mmap, POLLIN, POLLOUT, PollFd};
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
-use crate::platform::{Backend, Handle, PlatformEvent, Waker, WindowOptions, clip_surrounding};
+use crate::platform::{Anchor, Backend, Handle, KeyboardMode, Layer, OutputInfo, PlatformEvent, SurfaceRole, Waker, WindowOptions, clip_surrounding};
 use crate::render::merge_rects;
 use crate::render::raster::Target;
 use crate::ui::{ResizeEdge, WindowRequest};
@@ -62,7 +64,11 @@ impl Conn {
             };
             UnixStream::connect(path)?
         };
-        Ok(Conn { sock, inbuf: Vec::with_capacity(8192), in_fds: VecDeque::new(), out: Vec::with_capacity(4096), out_fds: Vec::new() })
+        Ok(Conn::new(sock))
+    }
+
+    fn new(sock: UnixStream) -> Conn {
+        Conn { sock, inbuf: Vec::with_capacity(8192), in_fds: VecDeque::new(), out: Vec::with_capacity(4096), out_fds: Vec::new() }
     }
 
     fn send(&mut self, obj: u32, op: u16, args: &[Arg]) {
@@ -208,6 +214,9 @@ enum Obj {
     Surface(Handle),
     XdgSurface(Handle),
     Toplevel(Handle),
+    LayerSurface(Handle),
+    LockSurface(Handle),
+    SessionLock,
     Decoration(Handle),
     FracScale(Handle),
     Buffer(Handle, usize),
@@ -237,6 +246,19 @@ struct Globals {
     viewporter: Option<u32>,
     cursor_shape: Option<u32>,
     text_input_manager: Option<u32>,
+    /// (id, bound version)
+    layer_shell: Option<(u32, u32)>,
+    session_lock: Option<u32>,
+}
+
+/// A `wl_output`: what it said so far, and what its last `done` confirmed.
+struct OutputSlot {
+    id: u32,
+    /// The registry name, for `global_remove`.
+    global: u32,
+    pending: OutputInfo,
+    /// `None` until the first `done`.
+    current: Option<OutputInfo>,
 }
 
 /// A drag over one of the app's windows.
@@ -272,8 +294,16 @@ struct Slot {
 
 struct Win {
     surface: u32,
+    /// The xdg-shell objects; 0 for layer and lock surfaces.
     xdg_surface: u32,
     toplevel: u32,
+    /// `zwlr_layer_surface_v1` or `ext_session_lock_surface_v1`.
+    layer: Option<u32>,
+    lock_surface: Option<u32>,
+    /// Undrawn pixels are transparent: no opaque region.
+    transparent: bool,
+    /// Shows nothing: one transparent pixel stretched by the viewport.
+    invisible: bool,
     decoration: Option<u32>,
     frac: Option<u32>,
     viewport: Option<u32>,
@@ -336,6 +366,9 @@ pub struct Wayland {
     g: Globals,
     output_scale: HashMap<u32, i32>,
     output_pending: HashMap<u32, i32>,
+    outputs: Vec<OutputSlot>,
+    /// The session lock this client holds, and whether `locked` came.
+    lock: Option<(u32, bool)>,
     wins: HashMap<Handle, Win>,
     next_handle: Handle,
     events: Vec<PlatformEvent>,
@@ -371,6 +404,8 @@ pub struct Wayland {
     drag_in: Option<DragIn>,
     /// The app's own drag: its source, window and data.
     drag_out: Option<(u32, Handle, Arc<DragData>)>,
+    /// The transparent pixel invisible windows show.
+    clear_pixel: Option<(File, Mmap, u32)>,
     // Cursors for compositors without cursor-shape-v1.
     cursor_surface: Option<u32>,
     cursor_cache: HashMap<(Cursor, i32), Option<CursorBuf>>,
@@ -431,7 +466,10 @@ fn is_modifier(k: &Key) -> bool {
 
 impl Wayland {
     pub fn connect() -> io::Result<Wayland> {
-        let conn = Conn::connect()?;
+        Wayland::start(Conn::connect()?)
+    }
+
+    fn start(conn: Conn) -> io::Result<Wayland> {
         let (wake_r, wake_w) = sys::pipe()?;
         sys::set_nonblocking(&wake_r, true)?;
         sys::set_nonblocking(&wake_w, true)?;
@@ -444,6 +482,8 @@ impl Wayland {
             g: Globals::default(),
             output_scale: HashMap::new(),
             output_pending: HashMap::new(),
+            outputs: Vec::new(),
+            lock: None,
             wins: HashMap::new(),
             next_handle: 1,
             events: Vec::new(),
@@ -474,6 +514,7 @@ impl Wayland {
             press_serial: 0,
             drag_in: None,
             drag_out: None,
+            clear_pixel: None,
             cursor_surface: None,
             cursor_cache: HashMap::new(),
             text_input: None,
@@ -527,6 +568,26 @@ impl Wayland {
 
     fn compositor(&self) -> (u32, u32) {
         self.g.compositor.unwrap_or((0, 0))
+    }
+
+    fn output_mut(&mut self, id: u32) -> Option<&mut OutputSlot> {
+        self.outputs.iter_mut().find(|o| o.id == id)
+    }
+
+    /// Tell the app every output described so far.
+    fn push_outputs(&mut self) {
+        let list: Vec<OutputInfo> = self.outputs.iter().filter_map(|o| o.current.clone()).collect();
+        self.events.retain(|e| !matches!(e, PlatformEvent::Outputs(_)));
+        self.events.push(PlatformEvent::Outputs(list));
+    }
+
+    /// The `wl_output` with this connector name (`None`: the first one).
+    fn find_output(&self, name: Option<&str>) -> io::Result<u32> {
+        let found = match name {
+            Some(n) => self.outputs.iter().find(|o| o.current.as_ref().is_some_and(|c| c.name == n)),
+            None => self.outputs.iter().find(|o| o.current.is_some()),
+        };
+        found.map(|o| o.id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("wisp: no output {}", name.unwrap_or("at all"))))
     }
 
     fn roundtrip(&mut self) -> io::Result<()> {
@@ -638,6 +699,19 @@ impl Wayland {
                 let (name, iface, ver) = (r.u(), r.s(), r.u());
                 self.global(name, &iface, ver);
             }
+            (Obj::Registry, 1) => {
+                let name = r.u();
+                if let Some(i) = self.outputs.iter().position(|o| o.global == name) {
+                    let o = self.outputs.remove(i);
+                    self.output_scale.remove(&o.id);
+                    self.output_pending.remove(&o.id);
+                    for w in self.wins.values_mut() {
+                        w.outputs.retain(|x| *x != o.id);
+                    }
+                    self.destroy(o.id, 0);
+                    self.push_outputs();
+                }
+            }
             (Obj::Sync, 0) => self.sync_done = true,
             (Obj::Frame(h), 0) => {
                 if let Some(w) = self.wins.get_mut(&h) {
@@ -649,11 +723,45 @@ impl Wayland {
                 let serial = r.u();
                 self.conn.send(id, 3, &[Arg::U(serial)]);
             }
+            (Obj::Output, 0) => {
+                let (x, y, _pw, _ph, _subpixel, make, model) = (r.i(), r.i(), r.i(), r.i(), r.i(), r.s(), r.s());
+                if let Some(o) = self.output_mut(id) {
+                    (o.pending.x, o.pending.y, o.pending.make, o.pending.model) = (x, y, make, model);
+                }
+            }
+            (Obj::Output, 1) => {
+                let (flags, w, h, refresh) = (r.u(), r.i(), r.i(), r.i());
+                if let Some(o) = self.output_mut(id).filter(|_| flags & 1 != 0) {
+                    (o.pending.width, o.pending.height, o.pending.refresh_mhz) = (w, h, refresh);
+                }
+            }
+            (Obj::Output, 4) => {
+                let name = r.s();
+                if let Some(o) = self.output_mut(id) {
+                    o.pending.name = name;
+                }
+            }
+            (Obj::Output, 5) => {
+                let d = r.s();
+                if let Some(o) = self.output_mut(id) {
+                    o.pending.description = d;
+                }
+            }
             (Obj::Output, 3) => {
                 let s = r.i();
                 self.output_pending.insert(id, s);
+                if let Some(o) = self.output_mut(id) {
+                    o.pending.scale = s;
+                }
             }
             (Obj::Output, 2) => {
+                if let Some(o) = self.output_mut(id) {
+                    if o.pending.scale == 0 {
+                        o.pending.scale = 1;
+                    }
+                    o.current = Some(o.pending.clone());
+                    self.push_outputs();
+                }
                 if let Some(s) = self.output_pending.remove(&id) {
                     self.output_scale.insert(id, s);
                     let hs: Vec<Handle> = self.wins.iter().filter(|(_, w)| w.outputs.contains(&id)).map(|(h, _)| *h).collect();
@@ -696,6 +804,36 @@ impl Wayland {
                 }
             }
             (Obj::Toplevel(h), 1) => self.events.push(PlatformEvent::CloseRequested(h)),
+            (Obj::LayerSurface(h), 0) => {
+                let (serial, w, hgt) = (r.u(), r.u(), r.u());
+                self.conn.send(id, 6, &[Arg::U(serial)]);
+                if let Some(win) = self.wins.get_mut(&h) {
+                    win.pending = Some((w as i32, hgt as i32, false));
+                }
+                self.configure(h);
+            }
+            (Obj::LayerSurface(h), 1) => self.events.push(PlatformEvent::SurfaceClosed(h)),
+            (Obj::LockSurface(h), 0) => {
+                let (serial, w, hgt) = (r.u(), r.u(), r.u());
+                self.conn.send(id, 1, &[Arg::U(serial)]);
+                if let Some(win) = self.wins.get_mut(&h) {
+                    win.pending = Some((w as i32, hgt as i32, false));
+                }
+                self.configure(h);
+            }
+            (Obj::SessionLock, 0) => {
+                if let Some(l) = self.lock.as_mut().filter(|l| l.0 == id) {
+                    l.1 = true;
+                    self.events.push(PlatformEvent::Locked);
+                }
+            }
+            (Obj::SessionLock, 1) => {
+                if let Some((lock, locked)) = self.lock.take_if(|l| l.0 == id) {
+                    // After `locked` only unlock_and_destroy may end the object.
+                    self.destroy(lock, if locked { 2 } else { 0 });
+                    self.events.push(PlatformEvent::LockFinished);
+                }
+            }
             (Obj::XdgSurface(h), 0) => {
                 let serial = r.u();
                 self.conn.send(id, 4, &[Arg::U(serial)]);
@@ -824,7 +962,8 @@ impl Wayland {
                 self.g.seat = Some((self.bind(name, iface, v, Obj::Seat), v));
             }
             "wl_output" => {
-                self.bind(name, iface, ver.min(3), Obj::Output);
+                let id = self.bind(name, iface, ver.min(4), Obj::Output);
+                self.outputs.push(OutputSlot { id, global: name, pending: OutputInfo::default(), current: None });
             }
             "wl_data_device_manager" if self.g.data_manager.is_none() => {
                 self.g.data_manager = Some(self.bind(name, iface, ver.min(3), Obj::Global));
@@ -835,6 +974,11 @@ impl Wayland {
             "wp_viewporter" => self.g.viewporter = Some(self.bind(name, iface, 1, Obj::Global)),
             "wp_cursor_shape_manager_v1" => self.g.cursor_shape = Some(self.bind(name, iface, 1, Obj::Global)),
             "zwp_text_input_manager_v3" => self.g.text_input_manager = Some(self.bind(name, iface, 1, Obj::Global)),
+            "zwlr_layer_shell_v1" if self.g.layer_shell.is_none() => {
+                let v = ver.min(4);
+                self.g.layer_shell = Some((self.bind(name, iface, v, Obj::Global), v));
+            }
+            "ext_session_lock_manager_v1" if self.g.session_lock.is_none() => self.g.session_lock = Some(self.bind(name, iface, 1, Obj::Global)),
             _ => {}
         }
     }
@@ -882,7 +1026,8 @@ impl Wayland {
     fn configure(&mut self, h: Handle) {
         let Some(w) = self.wins.get_mut(&h) else { return };
         let (cw, ch, maximized) = w.pending.take().unwrap_or((0, 0, w.maximized));
-        let mut size = if cw > 0 && ch > 0 { Size::new(cw as f32, ch as f32) } else { w.size };
+        // Zero leaves that dimension to the client.
+        let mut size = Size::new(if cw > 0 { cw as f32 } else { w.size.w }, if ch > 0 { ch as f32 } else { w.size.h });
         if let Some(m) = w.min_size {
             size = Size::new(size.w.max(m.w), size.h.max(m.h));
         }
@@ -1293,7 +1438,7 @@ impl Wayland {
             }
             _ => {}
         }
-        let opaque = !w.csd && w.opaque_sent != logical;
+        let opaque = !w.csd && !w.transparent && w.opaque_sent != logical;
         if opaque {
             w.opaque_sent = logical;
         }
@@ -1311,6 +1456,39 @@ impl Wayland {
         }
     }
 
+    /// Show an invisible window: the transparent pixel, stretched to its
+    /// size. Nothing is drawn, and nothing more is sent until it is resized.
+    fn present_invisible(&mut self, h: Handle, viewport: u32) {
+        let Some(logical) = self.wins.get(&h).map(|w| (w.size.w.round() as i32, w.size.h.round() as i32)) else { return };
+        if self.wins.get(&h).is_some_and(|w| w.dest_sent == logical) {
+            return;
+        }
+        if self.clear_pixel.is_none() {
+            // A new memfd reads as zeros: transparent black.
+            match self.shm_buffer(1, 1, Obj::Quiet) {
+                Ok(b) => self.clear_pixel = Some(b),
+                Err(e) => {
+                    eprintln!("wisp: cannot allocate a pixel buffer: {e}");
+                    return;
+                }
+            }
+        }
+        let buffer = self.clear_pixel.as_ref().map(|b| b.2).unwrap_or(0);
+        let (_, cver) = self.compositor();
+        let Some(w) = self.wins.get_mut(&h) else { return };
+        let surface = w.surface;
+        w.dest_sent = logical;
+        let rescale = w.buffer_scale_sent != 1 && cver >= 3;
+        w.buffer_scale_sent = 1;
+        if rescale {
+            self.conn.send(surface, 8, &[Arg::I(1)]);
+        }
+        self.conn.send(viewport, 2, &[Arg::I(logical.0), Arg::I(logical.1)]);
+        self.conn.send(surface, 1, &[Arg::U(buffer), Arg::I(0), Arg::I(0)]);
+        self.conn.send(surface, 2, &[Arg::I(0), Arg::I(0), Arg::I(logical.0), Arg::I(logical.1)]);
+        self.conn.send(surface, 6, &[]);
+    }
+
     fn release_capture(&mut self, h: Handle) {
         // The compositor takes over the pointer for interactive moves and
         // resizes and the button release never reaches us.
@@ -1321,40 +1499,103 @@ impl Wayland {
 
 impl Backend for Wayland {
     fn create_window(&mut self, opts: &WindowOptions) -> io::Result<Handle> {
+        // Check what the role needs before creating anything.
+        let output = match &opts.role {
+            SurfaceRole::Toplevel => 0,
+            SurfaceRole::Layer(_) if self.g.layer_shell.is_none() => return Err(io::Error::new(io::ErrorKind::Unsupported, "wisp: the compositor has no zwlr_layer_shell_v1")),
+            SurfaceRole::Lock if self.g.session_lock.is_none() => return Err(io::Error::new(io::ErrorKind::Unsupported, "wisp: the compositor has no ext_session_lock_manager_v1")),
+            SurfaceRole::Layer(_) => match &opts.output {
+                Some(name) => self.find_output(Some(name))?,
+                None => 0,
+            },
+            SurfaceRole::Lock => self.find_output(opts.output.as_deref())?,
+        };
         let h = self.next_handle;
         self.next_handle += 1;
         let (comp, _) = self.compositor();
-        let wm = self.g.wm_base.unwrap_or(0);
         let surface = self.new_id(Obj::Surface(h));
         self.conn.send(comp, 0, &[Arg::U(surface)]);
-        let xdg_surface = self.new_id(Obj::XdgSurface(h));
-        self.conn.send(wm, 2, &[Arg::U(xdg_surface), Arg::U(surface)]);
-        let toplevel = self.new_id(Obj::Toplevel(h));
-        self.conn.send(xdg_surface, 1, &[Arg::U(toplevel)]);
-        self.conn.send(toplevel, 2, &[Arg::S(&opts.title)]);
-        self.conn.send(toplevel, 3, &[Arg::S(&opts.app_id)]);
         let size = Size::new(opts.size.w.round().max(1.0), opts.size.h.round().max(1.0));
-        if !opts.resizable {
-            for op in [7, 8] {
-                self.conn.send(toplevel, op, &[Arg::I(size.w as i32), Arg::I(size.h as i32)]);
+        let (mut xdg_surface, mut toplevel, mut decoration, mut layer, mut lock_surface) = (0, 0, None, None, None);
+        match &opts.role {
+            SurfaceRole::Toplevel => {
+                let wm = self.g.wm_base.unwrap_or(0);
+                xdg_surface = self.new_id(Obj::XdgSurface(h));
+                self.conn.send(wm, 2, &[Arg::U(xdg_surface), Arg::U(surface)]);
+                toplevel = self.new_id(Obj::Toplevel(h));
+                self.conn.send(xdg_surface, 1, &[Arg::U(toplevel)]);
+                self.conn.send(toplevel, 2, &[Arg::S(&opts.title)]);
+                self.conn.send(toplevel, 3, &[Arg::S(&opts.app_id)]);
+                if !opts.resizable {
+                    for op in [7, 8] {
+                        self.conn.send(toplevel, op, &[Arg::I(size.w as i32), Arg::I(size.h as i32)]);
+                    }
+                } else if let Some(m) = opts.min_size {
+                    self.conn.send(toplevel, 8, &[Arg::I(m.w as i32), Arg::I(m.h as i32)]);
+                }
+                if opts.maximized {
+                    self.conn.send(toplevel, 9, &[]);
+                }
+                // `WISP_CSD=1` draws wisp's own title bar even where the compositor
+                // offers server-side decorations (identical look on every desktop).
+                let force_csd = std::env::var_os("WISP_CSD").is_some_and(|v| v != "0");
+                decoration = self.g.decoration.map(|m| {
+                    let d = self.new_id(Obj::Decoration(h));
+                    self.conn.send(m, 1, &[Arg::U(d), Arg::U(toplevel)]);
+                    let mode = if opts.decorations && !force_csd { 2 } else { 1 };
+                    self.conn.send(d, 1, &[Arg::U(mode)]);
+                    d
+                });
             }
-        } else if let Some(m) = opts.min_size {
-            self.conn.send(toplevel, 8, &[Arg::I(m.w as i32), Arg::I(m.h as i32)]);
+            SurfaceRole::Layer(l) => {
+                let (shell, version) = self.g.layer_shell.unwrap_or((0, 0));
+                let ls = self.new_id(Obj::LayerSurface(h));
+                let tier = match l.layer {
+                    Layer::Background => 0,
+                    Layer::Bottom => 1,
+                    Layer::Top => 2,
+                    Layer::Overlay => 3,
+                };
+                self.conn.send(shell, 0, &[Arg::U(ls), Arg::U(surface), Arg::U(output), Arg::U(tier), Arg::S(&l.namespace)]);
+                // A dimension between two opposite anchors is the compositor's to fill.
+                let w = if l.anchor.contains(Anchor::LEFT | Anchor::RIGHT) { 0 } else { size.w as u32 };
+                let hgt = if l.anchor.contains(Anchor::TOP | Anchor::BOTTOM) { 0 } else { size.h as u32 };
+                self.conn.send(ls, 0, &[Arg::U(w), Arg::U(hgt)]);
+                self.conn.send(ls, 1, &[Arg::U(l.anchor.0 & 15)]);
+                self.conn.send(ls, 2, &[Arg::I(l.exclusive_zone)]);
+                let [top, right, bottom, left] = l.margin;
+                self.conn.send(ls, 3, &[Arg::I(top), Arg::I(right), Arg::I(bottom), Arg::I(left)]);
+                let kb = match l.keyboard {
+                    KeyboardMode::None => 0,
+                    KeyboardMode::Exclusive => 1,
+                    KeyboardMode::OnDemand if version >= 4 => 2,
+                    KeyboardMode::OnDemand => 1,
+                };
+                self.conn.send(ls, 4, &[Arg::U(kb)]);
+                layer = Some(ls);
+            }
+            SurfaceRole::Lock => {
+                let lock = match self.lock {
+                    Some((lock, _)) => lock,
+                    None => {
+                        let lock = self.new_id(Obj::SessionLock);
+                        self.conn.send(self.g.session_lock.unwrap_or(0), 1, &[Arg::U(lock)]);
+                        self.lock = Some((lock, false));
+                        lock
+                    }
+                };
+                let ls = self.new_id(Obj::LockSurface(h));
+                self.conn.send(lock, 1, &[Arg::U(ls), Arg::U(surface), Arg::U(output)]);
+                lock_surface = Some(ls);
+            }
         }
-        if opts.maximized {
-            self.conn.send(toplevel, 9, &[]);
-        }
-        // `WISP_CSD=1` draws wisp's own title bar even where the compositor
-        // offers server-side decorations (identical look on every desktop).
-        let force_csd = std::env::var_os("WISP_CSD").is_some_and(|v| v != "0");
-        let decoration = self.g.decoration.map(|m| {
-            let d = self.new_id(Obj::Decoration(h));
-            self.conn.send(m, 1, &[Arg::U(d), Arg::U(toplevel)]);
-            let mode = if opts.decorations && !force_csd { 2 } else { 1 };
-            self.conn.send(d, 1, &[Arg::U(mode)]);
-            d
-        });
         let (frac, viewport) = match (self.g.fractional, self.g.viewporter) {
+            // An invisible window needs only the viewport that stretches its pixel.
+            (_, Some(vp)) if opts.invisible => {
+                let v = self.new_id(Obj::Quiet);
+                self.conn.send(vp, 1, &[Arg::U(v), Arg::U(surface)]);
+                (None, Some(v))
+            }
             (Some(fm), Some(vp)) => {
                 let f = self.new_id(Obj::FracScale(h));
                 self.conn.send(fm, 1, &[Arg::U(f), Arg::U(surface)]);
@@ -1370,14 +1611,18 @@ impl Backend for Wayland {
                 surface,
                 xdg_surface,
                 toplevel,
+                layer,
+                lock_surface,
+                transparent: opts.transparent || opts.invisible,
+                invisible: opts.invisible,
                 decoration,
                 frac,
                 viewport,
                 size,
-                csd: decoration.is_none(),
+                csd: toplevel != 0 && decoration.is_none(),
                 configured: false,
                 maximized: false,
-                min_size: if opts.resizable { opts.min_size } else { Some(size) },
+                min_size: if toplevel == 0 { None } else if opts.resizable { opts.min_size } else { Some(size) },
                 pending: None,
                 outputs: Vec::new(),
                 preferred_scale: None,
@@ -1391,16 +1636,27 @@ impl Backend for Wayland {
                 cursor: Cursor::Default,
             },
         );
-        self.conn.send(surface, 6, &[]);
+        // A lock surface is configured without a first commit; committing
+        // before that configure is a protocol error.
+        if lock_surface.is_none() {
+            self.conn.send(surface, 6, &[]);
+        }
         // Wait for the first configure, which also settles the decoration
         // mode. Compositors may send it after answering a sync, so wait for
-        // the configure itself.
+        // the configure itself. A refused lock ends the wait at once.
+        let fail = |wl: &mut Self, msg: &str| {
+            wl.destroy_window(h);
+            Err(err(msg))
+        };
         self.roundtrip()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.wins.get(&h).is_some_and(|w| w.configured) {
+            if lock_surface.is_some() && self.lock.is_none() {
+                return fail(self, "wisp: the compositor refused to lock the session");
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(err("the Wayland compositor never configured the window"));
+                return fail(self, "the Wayland compositor never configured the window");
             }
             let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }];
             sys::poll_fds(&mut p, left.as_millis() as i32)?;
@@ -1415,11 +1671,16 @@ impl Backend for Wayland {
         for s in &w.slots {
             self.destroy(s.buffer, 0);
         }
-        for id in [w.viewport, w.frac, w.decoration].into_iter().flatten() {
+        for id in [w.viewport, w.frac, w.decoration, w.lock_surface].into_iter().flatten() {
             self.destroy(id, 0);
         }
-        self.destroy(w.toplevel, 0);
-        self.destroy(w.xdg_surface, 0);
+        if let Some(ls) = w.layer {
+            self.destroy(ls, 7);
+        }
+        if w.toplevel != 0 {
+            self.destroy(w.toplevel, 0);
+            self.destroy(w.xdg_surface, 0);
+        }
         self.destroy(w.surface, 0);
         if self.pointer_focus == Some(h) {
             self.pointer_focus = None;
@@ -1440,7 +1701,7 @@ impl Backend for Wayland {
     }
 
     fn set_title(&mut self, h: Handle, title: &str) {
-        if let Some(t) = self.wins.get(&h).map(|w| w.toplevel) {
+        if let Some(t) = self.wins.get(&h).map(|w| w.toplevel).filter(|t| *t != 0) {
             self.conn.send(t, 2, &[Arg::S(title)]);
         }
     }
@@ -1457,6 +1718,13 @@ impl Backend for Wayland {
     fn window_request(&mut self, h: Handle, r: WindowRequest) {
         let Some(w) = self.wins.get(&h) else { return };
         let (t, maximized) = (w.toplevel, w.maximized);
+        if t == 0 {
+            // Layer and lock surfaces are placed by the compositor.
+            if r == WindowRequest::Close {
+                self.events.push(PlatformEvent::CloseRequested(h));
+            }
+            return;
+        }
         let seat = self.g.seat.map(|s| s.0).unwrap_or(0);
         match r {
             WindowRequest::StartMove => {
@@ -1482,6 +1750,10 @@ impl Backend for Wayland {
     }
 
     fn present(&mut self, h: Handle, damage: Option<&[IRect]>, draw: &mut dyn FnMut(&mut Target, &[IRect])) {
+        if let Some(vp) = self.wins.get(&h).filter(|w| w.invisible).and_then(|w| w.viewport) {
+            self.present_invisible(h, vp);
+            return;
+        }
         let Some((bw, bh)) = self.wins.get(&h).map(|w| w.buffer_size(&self.output_scale)) else { return };
         let Some(i) = self.pick_slot(h, bw, bh) else { return };
         self.sync_surface_state(h);
@@ -1636,6 +1908,13 @@ impl Backend for Wayland {
         self.drag_out = Some((src, w, Arc::new(data)));
         let _ = self.conn.flush();
     }
+    fn unlock_session(&mut self) {
+        let Some((lock, locked)) = self.lock.take() else { return };
+        self.destroy(lock, if locked { 2 } else { 0 });
+        // The unlock must reach the compositor even if the app exits next.
+        let _ = self.roundtrip();
+    }
+
     fn clipboard_get(&mut self) -> Option<String> {
         if self.own_source.is_some() {
             return Some(self.own_text.to_string());
@@ -1645,5 +1924,274 @@ impl Backend for Wayland {
         let mime = *TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))?;
         let data = self.receive(offer, mime)?;
         Some(String::from_utf8_lossy(&data).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The wire protocol of the shell roles, against a fake compositor on a
+    //! socket pair: what wisp asks for, and how the compositor's answers
+    //! come back as platform events.
+    use super::*;
+    use crate::platform::LayerOptions;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    /// A request the fake compositor received: interface, opcode, payload.
+    type Log = Arc<Mutex<Vec<(String, u16, Vec<u8>)>>>;
+
+    fn u(b: &[u8], i: usize) -> u32 {
+        u32::from_ne_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
+    }
+
+    fn msg(obj: u32, op: u16, args: &[Arg]) -> Vec<u8> {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut c = Conn::new(a);
+        c.send(obj, op, args);
+        c.flush().unwrap();
+        let mut out = vec![0; c.out.len().max(64)];
+        let n = std::io::Read::read(&mut b, &mut out).unwrap();
+        out.truncate(n);
+        out
+    }
+
+    /// What the test asks the fake compositor to do next.
+    enum Do {
+        /// Send this event to the object that has this interface.
+        Event(&'static str, u16, Vec<u32>),
+        Quit,
+    }
+
+    /// Serves the registry, syncs and outputs, configures layer and lock
+    /// surfaces, and logs every request. `refuse_lock` answers `lock` with
+    /// `finished`.
+    fn fake_compositor(sock: UnixStream, log: Log, todo: mpsc::Receiver<Do>, refuse_lock: bool) {
+        use std::io::{Read, Write};
+        let globals = [("wl_compositor", 6), ("wl_shm", 1), ("xdg_wm_base", 6), ("wl_output", 4), ("zwlr_layer_shell_v1", 4), ("ext_session_lock_manager_v1", 1), ("wp_viewporter", 1)];
+        let mut ifaces: HashMap<u32, String> = HashMap::from([(1, "wl_display".to_string())]);
+        let mut sock = sock;
+        sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            match todo.try_recv() {
+                Ok(Do::Event(iface, op, args)) => {
+                    let obj = *ifaces.iter().find(|(_, i)| i.as_str() == iface).unwrap().0;
+                    out.extend(msg(obj, op, &args.iter().map(|a| Arg::U(*a)).collect::<Vec<_>>()));
+                }
+                Ok(Do::Quit) => return,
+                Err(_) => {}
+            }
+            let mut chunk = [0u8; 4096];
+            match sock.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => {}
+            }
+            while buf.len() >= 8 {
+                let size = (u(&buf, 1) >> 16) as usize;
+                if buf.len() < size {
+                    break;
+                }
+                let (obj, op) = (u(&buf, 0), (u(&buf, 1) & 0xffff) as u16);
+                let p: Vec<u8> = buf[8..size].to_vec();
+                buf.drain(..size);
+                let iface = ifaces.get(&obj).cloned().unwrap_or_default();
+                match (iface.as_str(), op) {
+                    ("wl_display", 1) => {
+                        ifaces.insert(u(&p, 0), "wl_registry".into());
+                        for (name, (g, v)) in globals.iter().enumerate() {
+                            out.extend(msg(u(&p, 0), 0, &[Arg::U(name as u32 + 1), Arg::S(g), Arg::U(*v)]));
+                        }
+                    }
+                    ("wl_display", 0) => {
+                        out.extend(msg(u(&p, 0), 0, &[Arg::U(0)]));
+                        out.extend(msg(1, 1, &[Arg::U(u(&p, 0))]));
+                    }
+                    ("wl_registry", 0) => {
+                        // name, interface (length-prefixed), version, new id
+                        let len = u(&p, 1) as usize;
+                        let iface = String::from_utf8_lossy(&p[8..8 + len - 1]).into_owned();
+                        let id = u(&p, 2 + len.div_ceil(4) + 1);
+                        if iface == "wl_output" {
+                            out.extend(msg(id, 0, &[Arg::I(0), Arg::I(0), Arg::I(600), Arg::I(340), Arg::I(0), Arg::S("Make"), Arg::S("Model"), Arg::I(0)]));
+                            out.extend(msg(id, 1, &[Arg::U(1), Arg::I(1920), Arg::I(1080), Arg::I(239_760)]));
+                            out.extend(msg(id, 4, &[Arg::S("DP-3")]));
+                            out.extend(msg(id, 3, &[Arg::I(1)]));
+                            out.extend(msg(id, 2, &[]));
+                        }
+                        ifaces.insert(id, iface);
+                    }
+                    ("wl_compositor", 0) => drop(ifaces.insert(u(&p, 0), "wl_surface".into())),
+                    ("wl_shm", 0) => drop(ifaces.insert(u(&p, 0), "wl_shm_pool".into())),
+                    ("wp_viewporter", 1) => drop(ifaces.insert(u(&p, 0), "wp_viewport".into())),
+                    ("zwlr_layer_shell_v1", 0) => drop(ifaces.insert(u(&p, 0), "zwlr_layer_surface_v1".into())),
+                    ("ext_session_lock_manager_v1", 1) => {
+                        ifaces.insert(u(&p, 0), "ext_session_lock_v1".into());
+                        out.extend(msg(u(&p, 0), if refuse_lock { 1 } else { 0 }, &[]));
+                    }
+                    ("ext_session_lock_v1", 1) => {
+                        ifaces.insert(u(&p, 0), "ext_session_lock_surface_v1".into());
+                        out.extend(msg(u(&p, 0), 0, &[Arg::U(9), Arg::U(1920), Arg::U(1080)]));
+                    }
+                    ("wl_surface", 6) => {
+                        // The initial commit of a layer surface asks for its configure.
+                        let configured = log.lock().unwrap().iter().any(|(i, o, _)| i == "zwlr_layer_surface_v1" && *o == 6);
+                        let layer = ifaces.iter().find(|(_, i)| i.as_str() == "zwlr_layer_surface_v1").map(|(id, _)| *id);
+                        if let (Some(ls), false) = (layer, configured) {
+                            out.extend(msg(ls, 0, &[Arg::U(7), Arg::U(1920), Arg::U(46)]));
+                        }
+                    }
+                    _ => {}
+                }
+                log.lock().unwrap().push((iface, op, p));
+            }
+            if !out.is_empty() {
+                sock.write_all(&out).unwrap();
+                out.clear();
+            }
+        }
+    }
+
+    struct Fake {
+        wl: Wayland,
+        log: Log,
+        todo: mpsc::Sender<Do>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fake {
+        fn start(refuse_lock: bool) -> Fake {
+            let (a, b) = UnixStream::pair().unwrap();
+            let log: Log = Arc::default();
+            let (todo, rx) = mpsc::channel();
+            let l = log.clone();
+            let server = Some(std::thread::spawn(move || fake_compositor(b, l, rx, refuse_lock)));
+            let wl = Wayland::start(Conn::new(a)).unwrap();
+            Fake { wl, log, todo, server }
+        }
+
+        fn requests(&self, iface: &str) -> Vec<(u16, Vec<u8>)> {
+            self.log.lock().unwrap().iter().filter(|(i, ..)| i == iface).map(|(_, op, p)| (*op, p.clone())).collect()
+        }
+
+        fn events(&mut self) -> Vec<PlatformEvent> {
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                self.wl.wait(Some(Duration::from_millis(5)), &mut out).unwrap();
+            }
+            out
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = self.todo.send(Do::Quit);
+            if let Some(s) = self.server.take() {
+                let _ = s.join();
+            }
+        }
+    }
+
+    #[test]
+    fn outputs_are_named_and_described() {
+        let mut f = Fake::start(false);
+        let outs = f.wl.outputs.iter().filter_map(|o| o.current.clone()).collect::<Vec<_>>();
+        assert_eq!(outs.len(), 1);
+        let o = &outs[0];
+        assert_eq!((o.name.as_str(), o.make.as_str(), o.width, o.height, o.refresh_mhz, o.scale), ("DP-3", "Make", 1920, 1080, 239_760, 1));
+        assert!(f.events().iter().any(|e| matches!(e, PlatformEvent::Outputs(l) if l.len() == 1)));
+    }
+
+    #[test]
+    fn a_panel_is_asked_for_and_configured_as_a_layer_surface() {
+        let mut f = Fake::start(false);
+        let layer = LayerOptions::new(Layer::Top, Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT).exclusive_zone(46).namespace("panel");
+        let opts = WindowOptions::new("panel").size(0.0, 46.0).layer(layer).output("DP-3");
+        let h = f.wl.create_window(&opts).unwrap();
+        f.events();
+        let output = f.wl.outputs[0].id;
+        let get = f.requests("zwlr_layer_shell_v1");
+        assert_eq!(get[0].0, 0, "get_layer_surface");
+        let p = &get[0].1;
+        assert_eq!((u(p, 2), u(p, 3)), (output, 2), "on DP-3, in the top layer");
+        assert_eq!(&p[20..25], b"panel");
+        let reqs = f.requests("zwlr_layer_surface_v1");
+        let find = |op: u16| reqs.iter().find(|r| r.0 == op).map(|r| r.1.clone()).unwrap_or_else(|| panic!("no request {op}"));
+        assert_eq!((u(&find(0), 0), u(&find(0), 1)), (0, 46), "set_size leaves the width to the compositor");
+        assert_eq!(u(&find(1), 0), 2 | 4 | 8, "set_anchor");
+        assert_eq!(u(&find(2), 0), 46, "set_exclusive_zone");
+        assert_eq!((0..4).map(|i| u(&find(3), i)).collect::<Vec<_>>(), [0, 0, 0, 0], "set_margin");
+        assert_eq!(u(&find(4), 0), 0, "set_keyboard_interactivity: none");
+        assert_eq!(u(&find(6), 0), 7, "ack_configure with the configure's serial");
+        let w = &f.wl.wins[&h];
+        assert!(w.toplevel == 0 && w.configured);
+        assert_eq!(w.size, Size::new(1920.0, 46.0));
+        assert!(f.requests("xdg_wm_base").is_empty(), "no xdg surface");
+
+        f.todo.send(Do::Event("zwlr_layer_surface_v1", 1, vec![])).unwrap();
+        let ev = f.events();
+        assert!(ev.iter().any(|e| matches!(e, PlatformEvent::SurfaceClosed(x) if *x == h)), "closed: {ev:?}");
+        f.wl.destroy_window(h);
+        f.events();
+        assert!(f.requests("zwlr_layer_surface_v1").iter().any(|r| r.0 == 7), "destroyed");
+    }
+
+    #[test]
+    fn a_missing_output_is_an_error_before_anything_is_created() {
+        let mut f = Fake::start(false);
+        let opts = WindowOptions::new("panel").layer(LayerOptions::new(Layer::Top, Anchor::BOTTOM)).output("HDMI-9");
+        assert_eq!(f.wl.create_window(&opts).unwrap_err().kind(), io::ErrorKind::NotFound);
+        f.events();
+        assert!(f.requests("wl_compositor").is_empty());
+    }
+
+    #[test]
+    fn the_session_locks_and_unlocks() {
+        let mut f = Fake::start(false);
+        let h = f.wl.create_window(&WindowOptions::new("lock").lock()).unwrap();
+        let ev = f.events();
+        let get = f.requests("ext_session_lock_v1");
+        assert_eq!(get[0].0, 1, "get_lock_surface");
+        assert_eq!(u(&get[0].1, 2), f.wl.outputs[0].id, "on the first output");
+        assert_eq!(f.requests("ext_session_lock_surface_v1")[0], (1, 9u32.to_ne_bytes().to_vec()), "ack_configure");
+        assert_eq!(f.wl.wins[&h].size, Size::new(1920.0, 1080.0));
+        assert!(ev.iter().any(|e| matches!(e, PlatformEvent::Locked)));
+        f.wl.unlock_session();
+        f.wl.destroy_window(h);
+        f.events();
+        assert!(f.requests("ext_session_lock_v1").iter().any(|r| r.0 == 2), "unlock_and_destroy after locked");
+        assert!(f.requests("ext_session_lock_surface_v1").iter().any(|r| r.0 == 0), "lock surface destroyed");
+    }
+
+    #[test]
+    fn a_refused_lock_fails_at_once_and_is_destroyed_not_unlocked() {
+        let mut f = Fake::start(true);
+        let t = Instant::now();
+        // The fake configures lock surfaces even for a refused lock, as a
+        // compositor may; what matters is that the lock object is ended.
+        let _ = f.wl.create_window(&WindowOptions::new("lock").lock());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let ev = f.events();
+        assert!(ev.iter().any(|e| matches!(e, PlatformEvent::LockFinished)), "{ev:?}");
+        let ends: Vec<u16> = f.requests("ext_session_lock_v1").iter().map(|r| r.0).filter(|op| *op != 1).collect();
+        assert_eq!(ends, [0], "destroy, since locked never came");
+    }
+
+    #[test]
+    fn an_invisible_window_shows_one_stretched_pixel() {
+        let mut f = Fake::start(false);
+        let opts = WindowOptions::new("catcher").layer(LayerOptions::new(Layer::Overlay, Anchor::ALL)).invisible(true);
+        let h = f.wl.create_window(&opts).unwrap();
+        assert!(f.wl.wins[&h].transparent);
+        f.wl.present(h, None, &mut |_, _| panic!("an invisible window is never drawn"));
+        f.wl.present(h, None, &mut |_, _| panic!("an invisible window is never drawn"));
+        f.events();
+        let pools = f.requests("wl_shm_pool");
+        let buffers: Vec<(u32, u32)> = pools.iter().filter(|r| r.0 == 0).map(|r| (u(&r.1, 2), u(&r.1, 3))).collect();
+        assert_eq!(buffers, [(1, 1)], "one 1x1 buffer, no full-size one");
+        let dest: Vec<(u32, u32)> = f.requests("wp_viewport").iter().filter(|r| r.0 == 2).map(|r| (u(&r.1, 0), u(&r.1, 1))).collect();
+        assert_eq!(dest, [(1920, 46)], "stretched to the configured size, once");
+        assert_eq!(f.requests("wl_surface").iter().filter(|r| r.0 == 1).count(), 1, "attached once");
     }
 }

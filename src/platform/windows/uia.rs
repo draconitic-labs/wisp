@@ -1527,6 +1527,12 @@ mod tests {
         }
     }
 
+    // A successful COM call can still have an optional result. Require a
+    // populated interface slot before using it or releasing its reference.
+    fn interface(p: Unk) -> Unk {
+        std::ptr::NonNull::new(p).expect("missing COM interface").as_ptr()
+    }
+
     // The calls below go through the vtables, as UI Automation makes them.
     // SAFETY (for each unsafe block in this test): every object is live and
     // of the interface its vtable is read as, and every out pointer is a
@@ -1540,13 +1546,11 @@ mod tests {
         let mut p = null_mut();
         let qi = |o: Unk, iid: &GUID, p: &mut Unk| unsafe { (vtbl::<IUnknownVtbl>(o).query_interface)(o, iid, p) };
         assert_eq!(qi(root, &IID_FRAGMENT_ROOT, &mut p), S_OK);
-        assert!(!p.is_null());
-        unsafe { release(p) };
+        unsafe { release(interface(p)) };
         assert_eq!(qi(root, &IID_INVOKE, &mut p), E_NOINTERFACE);
         assert!(p.is_null());
         assert_eq!(qi(root, &IID_FRAGMENT, &mut p), S_OK);
-        assert!(!p.is_null());
-        let frag = p;
+        let frag = interface(p);
         let try_nav = |o: Unk, dir: i32| {
             let mut p = null_mut();
             assert_eq!(unsafe { (vtbl::<FragmentVtbl>(o).navigate)(o, dir, &mut p) }, S_OK);
@@ -1554,15 +1558,13 @@ mod tests {
         };
         let nav = |o, dir| {
             let p = try_nav(o, dir);
-            assert!(!p.is_null());
-            p
+            interface(p)
         };
         let id_of = |o: Unk| unsafe { el::<FRAGMENT>(o) }.id;
         let simple = |o: Unk| {
             let mut p = null_mut();
             assert_eq!(qi(o, &IID_SIMPLE, &mut p), S_OK);
-            assert!(!p.is_null());
-            p
+            interface(p)
         };
         let prop = |o: Unk, id: i32| {
             let mut v = VARIANT::new(VT_EMPTY, 0);
@@ -1576,8 +1578,7 @@ mod tests {
         };
         let pattern = |o, id| {
             let p = try_pattern(o, id);
-            assert!(!p.is_null());
-            p
+            interface(p)
         };
 
         // The window's name and children, in order, and back.
@@ -1638,7 +1639,7 @@ mod tests {
         let tp = pattern(field_simple, UIA_TEXT_PATTERN);
         let mut doc = null_mut();
         assert_eq!(unsafe { (vtbl::<TextVtbl>(tp).document_range)(tp, &mut doc) }, S_OK);
-        assert!(!doc.is_null());
+        let doc = interface(doc);
         let rt = |r: Unk| {
             let mut b = null_mut();
             assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(r).text)(r, -1, &mut b) }, S_OK);
@@ -1647,7 +1648,7 @@ mod tests {
         assert_eq!(rt(doc), "Hello world");
         let mut word = null_mut();
         assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(doc).clone)(doc, &mut word) }, S_OK);
-        assert!(!word.is_null());
+        let word = interface(word);
         assert_eq!(unsafe { (vtbl::<TextRangeVtbl>(word).expand)(word, 2) }, S_OK);
         assert_eq!(rt(word), "Hello ");
         let mut moved = 0;

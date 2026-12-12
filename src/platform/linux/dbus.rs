@@ -415,6 +415,12 @@ impl Message {
     }
 
     fn encode(&self, serial: u32) -> Vec<u8> {
+        self.encode_with(serial, None, 0)
+    }
+
+    /// Encodes with an explicit body signature (`h` where the body holds a
+    /// `U32` fd index) and the number of fds that go with the message.
+    fn encode_with(&self, serial: u32, signature: Option<&str>, unix_fds: u32) -> Vec<u8> {
         let mut body = Writer { b: Vec::new() };
         for v in &self.body {
             body.value(v);
@@ -439,8 +445,13 @@ impl Message {
         if let Some(d) = self.destination.as_ref().filter(|d| !d.is_empty()) {
             field(6, Value::str(d.clone()));
         }
-        if !self.body.is_empty() {
+        if let Some(sig) = signature.filter(|s| !s.is_empty()) {
+            field(8, Value::Sig(sig.to_owned()));
+        } else if !self.body.is_empty() {
             field(8, Value::Sig(self.body.iter().map(|v| v.signature()).collect()));
+        }
+        if unix_fds > 0 {
+            field(9, Value::U32(unix_fds));
         }
         let mut w = Writer { b: vec![b'l', self.kind as u8, 0, 1] };
         w.u32(body.b.len() as u32);
@@ -503,6 +514,8 @@ pub struct Connection {
     inbuf: Vec<u8>,
     queue: VecDeque<Message>,
     pub unique_name: String,
+    /// The bus agreed to pass Unix fds ([`Connection::open_with_fds`]).
+    unix_fds: bool,
 }
 
 impl Connection {
@@ -516,6 +529,17 @@ impl Connection {
     }
 
     pub fn open(address: &str) -> io::Result<Connection> {
+        Connection::open_inner(address, false)
+    }
+
+    /// Like [`Connection::open`], and asks the bus to pass Unix fds
+    /// (`NEGOTIATE_UNIX_FD`), which [`Connection::send_with_fds`] needs.
+    /// Incoming fds are not received: an `h` argument reads as its index.
+    pub fn open_with_fds(address: &str) -> io::Result<Connection> {
+        Connection::open_inner(address, true)
+    }
+
+    fn open_inner(address: &str, unix_fds: bool) -> io::Result<Connection> {
         let mut last = err(format!("no usable D-Bus address in '{address}'"));
         for a in address.split(';') {
             let Some(params) = a.strip_prefix("unix:") else { continue };
@@ -529,35 +553,73 @@ impl Connection {
                 continue;
             };
             match sock {
-                Ok(s) => return Connection::handshake(s),
+                Ok(s) => return Connection::handshake(s, unix_fds),
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    fn handshake(mut sock: UnixStream) -> io::Result<Connection> {
+    fn handshake(mut sock: UnixStream, want_fds: bool) -> io::Result<Connection> {
         sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         use std::os::unix::fs::MetadataExt;
         let uid = std::fs::metadata("/proc/self")?.uid();
         let hex: String = uid.to_string().bytes().map(|b| format!("{b:02x}")).collect();
         sock.write_all(format!("\0AUTH EXTERNAL {hex}\r\n").as_bytes())?;
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        while !line.ends_with(b"\r\n") {
-            if sock.read(&mut byte)? == 0 || line.len() > 512 {
-                return Err(err("D-Bus authentication failed"));
-            }
-            line.push(byte[0]);
-        }
+        let line = read_auth_line(&mut sock)?;
         if !line.starts_with(b"OK ") {
             return Err(err(format!("D-Bus refused authentication: {}", String::from_utf8_lossy(&line).trim())));
         }
+        let mut unix_fds = false;
+        if want_fds {
+            sock.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+            unix_fds = read_auth_line(&mut sock)?.starts_with(b"AGREE_UNIX_FD");
+        }
         sock.write_all(b"BEGIN\r\n")?;
-        let mut c = Connection { sock, serial: 0, inbuf: Vec::new(), queue: VecDeque::new(), unique_name: String::new() };
+        let mut c = Connection { sock, serial: 0, inbuf: Vec::new(), queue: VecDeque::new(), unique_name: String::new(), unix_fds };
         let r = c.call(Message::call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", vec![]), Duration::from_secs(5))?;
         c.unique_name = r.body.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
         Ok(c)
+    }
+
+    /// Whether the bus agreed to pass Unix fds.
+    pub fn passes_fds(&self) -> bool {
+        self.unix_fds
+    }
+
+    /// Sends `m` with `fds` attached (SCM_RIGHTS). `signature` is the body's
+    /// signature with `h` for each fd argument, whose body value is its
+    /// `U32` index into `fds`. Needs [`Connection::open_with_fds`].
+    pub fn send_with_fds(&mut self, m: &Message, signature: &str, fds: &[RawFd]) -> io::Result<u32> {
+        if !self.unix_fds {
+            return Err(err("the bus did not agree to pass file descriptors"));
+        }
+        let mut rest = signature;
+        let mut n = 0;
+        while !rest.is_empty() {
+            rest = &rest[complete_type_len(rest)?..];
+            n += 1;
+        }
+        if n != m.body.len() {
+            return Err(err("the signature does not match the body"));
+        }
+        self.serial += 1;
+        let bytes = m.encode_with(self.serial, Some(signature), fds.len() as u32);
+        let fd = self.sock.as_raw_fd();
+        // The fds go with the first byte; the rest follows as plain data.
+        let sent = loop {
+            match super::sys::send_with_fds(fd, &bytes, fds) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut p = [super::sys::PollFd { fd, events: super::sys::POLLOUT, revents: 0 }];
+                    super::sys::poll_fds(&mut p, 5000)?;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        self.sock.write_all(&bytes[sent..])?;
+        Ok(self.serial)
     }
 
     /// Send a message; returns its serial.
@@ -699,6 +761,19 @@ impl Connection {
 }
 
 /// Undo D-Bus address escaping (`%xx`).
+/// One line of the SASL exchange, ending in CRLF.
+fn read_auth_line(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\r\n") {
+        if sock.read(&mut byte)? == 0 || line.len() > 512 {
+            return Err(err("D-Bus authentication failed"));
+        }
+        line.push(byte[0]);
+    }
+    Ok(line)
+}
+
 fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&percent_decode(s)).into_owned()
 }
@@ -752,6 +827,33 @@ mod tests {
         assert_eq!(d.path.as_deref(), Some("/a/b"));
         assert_eq!(d.body, body);
         assert_eq!(d.body[3].get("modal"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn reply_carries_an_fd() {
+        use std::os::fd::AsRawFd;
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut c = Connection { sock: a, serial: 0, inbuf: Vec::new(), queue: VecDeque::new(), unique_name: String::new(), unix_fds: false };
+        let call = Message { serial: 5, sender: Some(":1.9".into()), ..Message::call("x", "/", "i", "M", vec![]) };
+        let reply = Message::reply_to(&call, vec![Value::U32(0)]);
+        let file = std::fs::File::open("/proc/self/stat").unwrap();
+        // Without the bus's agreement nothing is sent.
+        assert!(c.send_with_fds(&reply, "h", &[file.as_raw_fd()]).is_err());
+        c.unix_fds = true;
+        assert!(c.send_with_fds(&reply, "hu", &[file.as_raw_fd()]).is_err());
+        c.send_with_fds(&reply, "h", &[file.as_raw_fd()]).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut fds = Vec::new();
+        let n = super::super::sys::recv_with_fds(b.as_raw_fd(), &mut buf, &mut fds).unwrap();
+        let d = Message::decode(&buf[..n]).unwrap();
+        assert_eq!(d.reply_serial, Some(5));
+        assert_eq!(d.body, vec![Value::U32(0)]);
+        assert_eq!(fds.len(), 1);
+        // The header names the body `h` and one fd (field 9, UNIX_FDS).
+        let (fields, _) = Reader { b: &buf[..n], p: 12 }.value("a(yv)", 0).unwrap();
+        let field = |code: u8| fields.items().iter().find(|f| f.items().first() == Some(&Value::Byte(code))).and_then(|f| f.items().get(1).cloned());
+        assert_eq!(field(8), Some(Value::Variant(Box::new(Value::Sig("h".into())))));
+        assert_eq!(field(9), Some(Value::Variant(Box::new(Value::U32(1)))));
     }
 
     #[test]

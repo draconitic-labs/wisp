@@ -639,6 +639,22 @@ mod tests {
     }
 
     #[test]
+    fn aligned_text_damage_covers_its_glyphs() {
+        // End-aligned text in a 180 px box sits at the right end, past its
+        // natural width: its draw bounds (and so its damage) must reach there.
+        use crate::color::Color;
+        use crate::geom::{IRect, Point};
+        use crate::render::{DisplayList, Painter};
+        let Some(mut f) = fonts() else { return };
+        let l = f.layout("31", &TextStyle { align: TextAlign::End, ..style() }, Some(180.0));
+        assert!(l.size.w < 60.0);
+        let mut list = DisplayList::default();
+        Painter::new(&mut list, 1.0, IRect::new(0, 0, 200, 200)).text(&l, Point::ZERO, Color::BLACK);
+        let d = list.damage_since(&DisplayList::default(), IRect::new(0, 0, 200, 200));
+        assert!(d.iter().any(|r| r.right() >= 180), "{d:?}");
+    }
+
+    #[test]
     fn scripts_resolve_through_common_and_brackets() {
         let chars: Vec<(usize, char)> = "a (б) 1".char_indices().collect();
         let s = resolve_scripts(&chars);

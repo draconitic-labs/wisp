@@ -92,8 +92,9 @@ timings and the number of pixels redrawn, so you can check them yourself.
   layer, anchors, exclusive zone, margins, keyboard focus, output) and
   session lock surfaces (`ext_session_lock_v1`, one per output), with the
   outputs, a surface the compositor closed, and the lock's state reported
-  to the app (`App::display`). Transparent windows, and invisible ones that
-  only take pointer input (one pixel of buffer, stretched). The other
+  to the app (`App::display`). Transparent windows, invisible ones that
+  only take pointer input (one pixel of buffer, stretched), and
+  click-through ones that take none (an on-screen display). The other
   backends refuse these roles rather than imitate them.
 - **Rendering**: anti-aliased paths (fills and strokes; lines, quadratic and
   cubic curves, arcs), rounded rectangles with per-corner radii, borders,

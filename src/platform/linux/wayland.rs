@@ -1515,6 +1515,13 @@ impl Backend for Wayland {
         let (comp, _) = self.compositor();
         let surface = self.new_id(Obj::Surface(h));
         self.conn.send(comp, 0, &[Arg::U(surface)]);
+        if opts.click_through {
+            // An empty input region: pointer events go to what is below.
+            let region = self.new_id(Obj::Quiet);
+            self.conn.send(comp, 1, &[Arg::U(region)]);
+            self.conn.send(surface, 5, &[Arg::U(region)]);
+            self.destroy(region, 0);
+        }
         let size = Size::new(opts.size.w.round().max(1.0), opts.size.h.round().max(1.0));
         let (mut xdg_surface, mut toplevel, mut decoration, mut layer, mut lock_surface) = (0, 0, None, None, None);
         match &opts.role {
@@ -2023,6 +2030,7 @@ mod tests {
                         ifaces.insert(id, iface);
                     }
                     ("wl_compositor", 0) => drop(ifaces.insert(u(&p, 0), "wl_surface".into())),
+                    ("wl_compositor", 1) => drop(ifaces.insert(u(&p, 0), "wl_region".into())),
                     ("wl_shm", 0) => drop(ifaces.insert(u(&p, 0), "wl_shm_pool".into())),
                     ("wp_viewporter", 1) => drop(ifaces.insert(u(&p, 0), "wp_viewport".into())),
                     ("zwlr_layer_shell_v1", 0) => drop(ifaces.insert(u(&p, 0), "zwlr_layer_surface_v1".into())),
@@ -2193,5 +2201,20 @@ mod tests {
         let dest: Vec<(u32, u32)> = f.requests("wp_viewport").iter().filter(|r| r.0 == 2).map(|r| (u(&r.1, 0), u(&r.1, 1))).collect();
         assert_eq!(dest, [(1920, 46)], "stretched to the configured size, once");
         assert_eq!(f.requests("wl_surface").iter().filter(|r| r.0 == 1).count(), 1, "attached once");
+    }
+
+    #[test]
+    fn a_click_through_window_has_an_empty_input_region_from_the_start() {
+        let mut f = Fake::start(false);
+        let opts = WindowOptions::new("osd").layer(LayerOptions::new(Layer::Overlay, Anchor::BOTTOM)).size(300.0, 56.0).click_through(true);
+        f.wl.create_window(&opts).unwrap();
+        f.events();
+        let surface: Vec<u16> = f.requests("wl_surface").iter().map(|r| r.0).collect();
+        let input = surface.iter().position(|&op| op == 5).expect("set_input_region sent");
+        let commit = surface.iter().position(|&op| op == 6).expect("committed");
+        assert!(input < commit, "the region applies from the first commit: {surface:?}");
+        assert!(f.requests("wl_compositor").iter().any(|r| r.0 == 1), "an (empty) region was made");
+        let region: Vec<u16> = f.requests("wl_region").iter().map(|r| r.0).collect();
+        assert_eq!(region, [0], "destroyed with nothing added to it");
     }
 }

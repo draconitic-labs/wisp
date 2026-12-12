@@ -220,6 +220,8 @@ h.save_png(WindowId::MAIN, "snapshot.png").unwrap();
 | `WISP_CSD=1` | Linux: draw wisp's own title bar even where the compositor offers decorations |
 | `WISP_SCALE=1.5` | X11: scale factor (default: from `Xft.dpi`) |
 | `WISP_FONT=/path/font.ttf` | Main UI font |
+| `WISP_FONT_FAMILY="Noto Sans"` | UI font family, found by file name (`NotoSans-Regular.ttf`, `-Medium`, `-SemiBold`, `-Bold`) |
+| `WISP_MONO_FAMILY=Hack` | Monospace family, found the same way |
 | `WISP_FONT_DIR=/path` | Extra directory to search for fonts |
 | `WISP_STATS=1` | Print per-frame timings |
 

@@ -920,6 +920,20 @@ impl<A: App> Headless<A> {
         self.inject(w, PlatformEvent::SurfaceClosed);
     }
 
+    /// Act as the compositor reporting its outputs anew, as when a monitor
+    /// is plugged in, removed or reconfigured. Starts as one 1920×1080
+    /// output named `HEADLESS-1`.
+    pub fn set_outputs(&mut self, outputs: Vec<crate::platform::OutputInfo>) {
+        self.backend.outputs.clone_from(&outputs);
+        self.backend.pending.push(PlatformEvent::Outputs(outputs));
+        self.settle();
+    }
+
+    /// The outputs the headless compositor reports.
+    pub fn outputs(&self) -> &[crate::platform::OutputInfo] {
+        &self.backend.outputs
+    }
+
     /// Act as the compositor ending a session lock by itself.
     pub fn compositor_ends_lock(&mut self) {
         self.backend.locked = false;

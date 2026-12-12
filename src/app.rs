@@ -150,7 +150,7 @@ impl<M: Send + 'static> Ctx<'_, M> {
         self.commands.push(Command::Clipboard(text.into()));
     }
     /// End the session lock and close every lock window (see
-    /// [`SurfaceRole::Lock`](crate::platform::SurfaceRole::Lock)).
+    /// [`SurfaceRole::Lock`]).
     pub fn unlock_session(&mut self) {
         self.commands.push(Command::Unlock);
     }

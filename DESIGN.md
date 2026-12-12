@@ -170,7 +170,12 @@ accessibility tree. There are five implementations:
   loading the Xcursor theme), and `wl_data_device` for the clipboard. The
   keyboard keymap the compositor sends is parsed by `linux/keys.rs`, a small
   XKB reader. Key repeat runs on the client side. Input methods come
-  through `zwp_text_input_v3`, and drags through `wl_data_device`.
+  through `zwp_text_input_v3`, and drags through `wl_data_device`. For
+  desktop shells, a window's `SurfaceRole` can make it a layer surface
+  (`zwlr_layer_shell_v1`) or a session lock surface (`ext_session_lock_v1`)
+  instead of a toplevel; outputs are named through `wl_output` version 4 so
+  apps can choose one, and an invisible window gets a single transparent
+  pixel stretched by `wp_viewporter` rather than a full-size buffer.
 - **X11** (`linux/x11.rs`) speaks the core protocol: authentication from
   `~/.Xauthority`, window-manager hints and protocols (EWMH and ICCCM),
   selections for the clipboard, XDND for drags, keyboard mapping from the

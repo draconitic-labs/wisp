@@ -87,6 +87,14 @@ timings and the number of pixels redrawn, so you can check them yourself.
   windows, HiDPI (integer and fractional scaling), server-side decorations
   where offered, a built-in client-side title bar and frame where not,
   interactive move and resize, minimize and maximize, and cursor shapes.
+- **Desktop-shell surfaces** on Wayland, for panels, docks, wallpapers,
+  notifications and lock screens: layer surfaces (`zwlr_layer_shell_v1`:
+  layer, anchors, exclusive zone, margins, keyboard focus, output) and
+  session lock surfaces (`ext_session_lock_v1`, one per output), with the
+  outputs, a surface the compositor closed, and the lock's state reported
+  to the app (`App::display`). Transparent windows, and invisible ones that
+  only take pointer input (one pixel of buffer, stretched). The other
+  backends refuse these roles rather than imitate them.
 - **Rendering**: anti-aliased paths (fills and strokes; lines, quadratic and
   cubic curves, arcs), rounded rectangles with per-corner radii, borders,
   Gaussian box shadows, linear and radial gradients, and images with
@@ -149,6 +157,7 @@ cargo run --release --example gallery     # every widget
 cargo run --release --example todo        # timers, background I/O, 2 windows, shortcuts
 cargo run --release --example desktop     # notifications, file dialogs, links
 cargo run --release --example counter     # the smallest app
+cargo run --release --example shell_surfaces # Wayland: a panel with a popup; `-- --lock` locks the session
 cargo run --release --example raster_demo # the 2D renderer on its own, to a PNG
 cargo run --release --example gallery -- --png out.png   # render offscreen
 ```
@@ -287,7 +296,9 @@ The following are not done yet:
   not meant for full-screen 4K animation.
 - **X11**: core cursor font, no MIT-SHM, and clipboard and drag transfers
   over ~256 KB (INCR) are not supported. Frames are paced by a 60 Hz timer.
-- **Wayland**: no popups or subsurfaces (overlays draw inside the window).
+- **Wayland**: no `xdg_popup` or subsurfaces (overlays draw inside the
+  window; a shell's popups can be overlay layer surfaces). Layer surfaces
+  cannot be moved or resized after they open; open a new one.
 - **Windows**: while a window is resized through the system frame, its
   content is redrawn only when the button is released. 64-bit only.
 

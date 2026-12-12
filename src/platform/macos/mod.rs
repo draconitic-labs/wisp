@@ -920,6 +920,9 @@ unsafe fn resize_loop(app: Id, window: Id, edge: ResizeEdge) {
 
 impl Backend for Mac {
     fn create_window(&mut self, opts: &WindowOptions) -> io::Result<Handle> {
+        if let Some(e) = opts.role_unsupported("macOS") {
+            return Err(e);
+        }
         let _pool = Pool::new();
         let mut style = STYLE_CLOSABLE | STYLE_MINIATURIZABLE;
         if opts.decorations {

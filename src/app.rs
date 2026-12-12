@@ -7,7 +7,7 @@
 
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
-use crate::platform::{Backend, Handle, PlatformEvent, WindowOptions, Waker};
+use crate::platform::{Backend, Handle, OutputInfo, PlatformEvent, SurfaceRole, WindowOptions, Waker};
 use crate::render::Renderer;
 use crate::text::Fonts;
 use crate::ui::widgets::chrome::{Frame, edge_cursor, frame_edge, title_bar};
@@ -52,6 +52,29 @@ pub trait App: Sized + 'static {
     fn close_requested(&mut self, _window: WindowId, _cx: &mut Ctx<Self::Message>) -> bool {
         true
     }
+
+    /// Something about the display as a whole changed: the outputs, a
+    /// layer surface the compositor closed, or the session lock. Apps that
+    /// open only ordinary windows can ignore it.
+    fn display(&mut self, _event: DisplayEvent, _cx: &mut Ctx<Self::Message>) {}
+}
+
+/// Events about the display as a whole, delivered to [`App::display`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisplayEvent {
+    /// Every output now. Sent once the backend knows them, and again on each
+    /// change (a monitor plugged in, removed or reconfigured).
+    Outputs(Vec<OutputInfo>),
+    /// The compositor closed this layer surface (for example, its output
+    /// went away). wisp has already closed the window; open a new one to
+    /// show it again.
+    Closed(WindowId),
+    /// The session is locked: the compositor shows only the app's lock
+    /// surfaces until [`Ctx::unlock_session`].
+    Locked,
+    /// The compositor refused the lock or ended it. wisp has closed the
+    /// lock windows.
+    LockFinished,
 }
 
 /// Sends messages to the app from any thread.
@@ -82,6 +105,7 @@ enum Command<M> {
     Title(WindowId, String),
     After(Duration, M),
     Clipboard(String),
+    Unlock,
 }
 
 /// Handed to [`App::update`] and [`App::init`] to cause effects.
@@ -125,6 +149,11 @@ impl<M: Send + 'static> Ctx<'_, M> {
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
         self.commands.push(Command::Clipboard(text.into()));
     }
+    /// End the session lock and close every lock window (see
+    /// [`SurfaceRole::Lock`](crate::platform::SurfaceRole::Lock)).
+    pub fn unlock_session(&mut self) {
+        self.commands.push(Command::Unlock);
+    }
 }
 
 struct Win<M> {
@@ -134,6 +163,10 @@ struct Win<M> {
     title: String,
     /// The app asked for decorations; `csd` says whether wisp draws them.
     decorations: bool,
+    /// A lock surface, closed when the lock ends.
+    lock: bool,
+    /// Undrawn pixels stay transparent.
+    transparent: bool,
     csd: bool,
     maximized: bool,
     configured: bool,
@@ -208,7 +241,7 @@ impl<A: App> Core<A> {
 
     fn open_window(&mut self, id: WindowId, opts: WindowOptions, backend: &mut dyn Backend) -> std::io::Result<()> {
         let handle = backend.create_window(&opts)?;
-        let csd = opts.decorations && backend.needs_client_decorations(handle);
+        let csd = opts.decorations && opts.role == SurfaceRole::Toplevel && backend.needs_client_decorations(handle);
         let mut tree = UiTree::new();
         tree.resize(opts.size, 1.0);
         self.wins.push(Win {
@@ -216,7 +249,9 @@ impl<A: App> Core<A> {
             handle,
             tree,
             title: opts.title.clone(),
-            decorations: opts.decorations,
+            decorations: opts.decorations && opts.role == SurfaceRole::Toplevel,
+            lock: opts.role == SurfaceRole::Lock,
+            transparent: opts.transparent || opts.invisible,
             csd,
             maximized: false,
             configured: false,
@@ -275,6 +310,10 @@ impl<A: App> Core<A> {
                     }
                     Command::After(d, m) => self.app_timers.push((Instant::now() + d, m)),
                     Command::Clipboard(t) => backend.clipboard_set(t),
+                    Command::Unlock => {
+                        backend.unlock_session();
+                        self.close_lock_windows(backend);
+                    }
                 }
             }
         }
@@ -285,6 +324,23 @@ impl<A: App> Core<A> {
             let w = self.wins.remove(i);
             backend.destroy_window(w.handle);
             self.widget_timers.retain(|k, _| k.0 != id);
+        }
+    }
+
+    fn close_lock_windows(&mut self, backend: &mut dyn Backend) {
+        let locks: Vec<WindowId> = self.wins.iter().filter(|w| w.lock).map(|w| w.id).collect();
+        for id in locks {
+            self.close_window(id, backend);
+        }
+    }
+
+    fn display_event(&mut self, ev: DisplayEvent) {
+        let mut cmds = std::mem::take(&mut self.commands);
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        self.app.display(ev, &mut cx);
+        self.commands = cmds;
+        for w in &mut self.wins {
+            w.needs_rebuild = true;
         }
     }
 
@@ -347,7 +403,7 @@ impl<A: App> Core<A> {
                 let renderer = &mut self.renderer;
                 let fonts = &self.fonts;
                 // Client-side frames have rounded, transparent corners.
-                let bg = if w.csd { crate::color::Color::TRANSPARENT } else { self.theme.background };
+                let bg = if w.csd || w.transparent { crate::color::Color::TRANSPARENT } else { self.theme.background };
                 let mut drawn = 0i64;
                 backend.present(w.handle, rects.as_deref(), &mut |target, regions| {
                     drawn = regions.iter().map(|r| r.area()).sum();
@@ -468,6 +524,19 @@ impl<A: App> Core<A> {
                 }
             }
             PlatformEvent::Pointer(h, pe) => self.pointer(h, pe, backend),
+            PlatformEvent::Outputs(list) => self.display_event(DisplayEvent::Outputs(list)),
+            PlatformEvent::SurfaceClosed(h) => {
+                if let Some(i) = self.win_by_handle(h) {
+                    let id = self.wins[i].id;
+                    self.close_window(id, backend);
+                    self.display_event(DisplayEvent::Closed(id));
+                }
+            }
+            PlatformEvent::Locked => self.display_event(DisplayEvent::Locked),
+            PlatformEvent::LockFinished => {
+                self.close_lock_windows(backend);
+                self.display_event(DisplayEvent::LockFinished);
+            }
             PlatformEvent::Access(h, id, action) => {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let msgs = {
@@ -689,6 +758,17 @@ impl<A: App> Headless<A> {
         h
     }
 
+    /// Like [`run_until_quit`]: no window until the app opens one (from
+    /// [`App::init`] or later).
+    pub fn without_window(app: A, scale: f32) -> Self {
+        let backend = crate::platform::headless::HeadlessBackend::new(scale);
+        let core = Core::new(app, Fonts::system(), Arc::new(|| {}));
+        let mut h = Headless { core, backend };
+        h.core.init(None, &mut h.backend).expect("headless init cannot fail");
+        h.settle();
+        h
+    }
+
     /// Process pending events, messages and timers that are due, then render.
     pub fn settle(&mut self) {
         for _ in 0..8 {
@@ -817,6 +897,34 @@ impl<A: App> Headless<A> {
     /// Act as assistive technology would: press, focus, set a value.
     pub fn access_action(&mut self, w: WindowId, id: WidgetId, action: AccessAction) {
         self.inject(w, |h| PlatformEvent::Access(h, id, action));
+    }
+
+    /// The app's open windows, in the order they were opened.
+    pub fn windows(&self) -> Vec<WindowId> {
+        self.core.wins.iter().map(|w| w.id).collect()
+    }
+
+    /// The options a window was opened with.
+    pub fn window_options(&self, w: WindowId) -> Option<&WindowOptions> {
+        self.handle(w).and_then(|h| self.backend.windows.get(&h)).map(|x| &x.opts)
+    }
+
+    /// Whether a lock window is open and the unlock has not come.
+    pub fn locked(&self) -> bool {
+        self.backend.locked
+    }
+
+    /// Act as the compositor closing a layer surface, as when its output
+    /// is unplugged.
+    pub fn compositor_closes(&mut self, w: WindowId) {
+        self.inject(w, PlatformEvent::SurfaceClosed);
+    }
+
+    /// Act as the compositor ending a session lock by itself.
+    pub fn compositor_ends_lock(&mut self) {
+        self.backend.locked = false;
+        self.backend.pending.push(PlatformEvent::LockFinished);
+        self.settle();
     }
 
     /// Write a window's last frame as PNG.

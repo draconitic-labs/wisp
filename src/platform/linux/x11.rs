@@ -1387,6 +1387,9 @@ impl X11 {
 
 impl Backend for X11 {
     fn create_window(&mut self, opts: &WindowOptions) -> io::Result<Handle> {
+        if let Some(e) = opts.role_unsupported("X11") {
+            return Err(e);
+        }
         let id = self.new_id();
         let s = self.scale;
         let (w, h) = (((opts.size.w * s).round() as i32).max(1), ((opts.size.h * s).round() as i32).max(1));

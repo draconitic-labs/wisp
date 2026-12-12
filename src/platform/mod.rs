@@ -26,7 +26,8 @@ pub type Handle = u64;
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
     pub title: String,
-    /// Initial inner size in logical pixels.
+    /// Initial inner size in logical pixels. For a layer surface, a
+    /// dimension spanned by two opposite anchors is left to the compositor.
     pub size: Size,
     pub min_size: Option<Size>,
     pub resizable: bool,
@@ -36,11 +37,37 @@ pub struct WindowOptions {
     /// Desktop-file / WM_CLASS identity.
     pub app_id: String,
     pub maximized: bool,
+    /// What the window is to the window system: an application window, a
+    /// desktop-shell layer, or a lock screen.
+    pub role: SurfaceRole,
+    /// The output (connector name, as in [`OutputInfo::name`]) to show a
+    /// layer or lock surface on. `None`: the compositor chooses for a layer
+    /// surface, the first output for a lock surface.
+    pub output: Option<String>,
+    /// Pixels the app leaves undrawn show what is behind the window, so
+    /// shaped popups can have rounded corners.
+    pub transparent: bool,
+    /// The window shows nothing at all and only takes pointer input, such as
+    /// a surface that catches clicks outside a popup. Implies `transparent`.
+    /// On Wayland it costs one pixel of buffer, scaled to its size.
+    pub invisible: bool,
 }
 
 impl WindowOptions {
     pub fn new(title: impl Into<String>) -> Self {
-        WindowOptions { title: title.into(), size: Size::new(800.0, 600.0), min_size: None, resizable: true, decorations: true, app_id: "wisp-app".into(), maximized: false }
+        WindowOptions {
+            title: title.into(),
+            size: Size::new(800.0, 600.0),
+            min_size: None,
+            resizable: true,
+            decorations: true,
+            app_id: "wisp-app".into(),
+            maximized: false,
+            role: SurfaceRole::Toplevel,
+            output: None,
+            transparent: false,
+            invisible: false,
+        }
     }
     pub fn size(mut self, w: f32, h: f32) -> Self {
         self.size = Size::new(w, h);
@@ -66,6 +93,167 @@ impl WindowOptions {
         self.maximized = m;
         self
     }
+    /// Make the window a desktop-shell layer surface (Wayland only).
+    pub fn layer(mut self, layer: LayerOptions) -> Self {
+        self.role = SurfaceRole::Layer(layer);
+        self
+    }
+    /// Make the window a lock surface (Wayland only); see [`SurfaceRole::Lock`].
+    pub fn lock(mut self) -> Self {
+        self.role = SurfaceRole::Lock;
+        self
+    }
+    /// Show a layer or lock surface on the output with this connector name.
+    pub fn output(mut self, name: impl Into<String>) -> Self {
+        self.output = Some(name.into());
+        self
+    }
+    pub fn transparent(mut self, t: bool) -> Self {
+        self.transparent = t;
+        self
+    }
+    pub fn invisible(mut self, i: bool) -> Self {
+        self.invisible = i;
+        self
+    }
+    /// The error a backend returns for a role it does not have.
+    pub(crate) fn role_unsupported(&self, backend: &str) -> Option<std::io::Error> {
+        let what = match self.role {
+            SurfaceRole::Toplevel => return None,
+            SurfaceRole::Layer(_) => "layer surfaces",
+            SurfaceRole::Lock => "lock surfaces",
+        };
+        Some(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("wisp: {backend} has no {what} (they need a Wayland compositor)")))
+    }
+}
+
+/// What a window is to the window system.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SurfaceRole {
+    /// An application window (an xdg-shell toplevel on Wayland).
+    #[default]
+    Toplevel,
+    /// A desktop-shell surface the compositor places in a layer of an
+    /// output: a panel, dock, wallpaper, notification or a shell's popup
+    /// (`zwlr_layer_shell_v1`). Wayland only. If the compositor closes it
+    /// (its output went away), the app hears [`DisplayEvent::Closed`](crate::app::DisplayEvent).
+    Layer(LayerOptions),
+    /// What one output shows while the session is locked
+    /// (`ext_session_lock_v1`). Opening the first one asks the compositor
+    /// to lock the session; open one per output. The app hears
+    /// [`DisplayEvent::Locked`](crate::app::DisplayEvent) once nothing else
+    /// is visible, and ends the lock with
+    /// [`Ctx::unlock_session`](crate::app::Ctx::unlock_session). Wayland only.
+    Lock,
+}
+
+/// The layers of an output, bottom-most first. Application windows sit
+/// between `Bottom` and `Top`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Layer {
+    Background,
+    Bottom,
+    #[default]
+    Top,
+    Overlay,
+}
+
+/// Output edges a layer surface is attached to; combine with `|`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Anchor(pub u32);
+
+impl Anchor {
+    pub const NONE: Anchor = Anchor(0);
+    pub const TOP: Anchor = Anchor(1);
+    pub const BOTTOM: Anchor = Anchor(2);
+    pub const LEFT: Anchor = Anchor(4);
+    pub const RIGHT: Anchor = Anchor(8);
+    pub const ALL: Anchor = Anchor(15);
+
+    pub fn contains(self, edges: Anchor) -> bool {
+        self.0 & edges.0 == edges.0
+    }
+}
+
+impl std::ops::BitOr for Anchor {
+    type Output = Anchor;
+    fn bitor(self, o: Anchor) -> Anchor {
+        Anchor(self.0 | o.0)
+    }
+}
+
+/// Whether a layer surface takes keyboard focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardMode {
+    /// Never.
+    #[default]
+    None,
+    /// All keyboard input while it is shown (on the top and overlay layers).
+    Exclusive,
+    /// Like a window: focused and unfocused by the user, by the
+    /// compositor's rules. Compositors too old for it give `Exclusive`.
+    OnDemand,
+}
+
+/// How a layer surface is placed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayerOptions {
+    pub layer: Layer,
+    pub anchor: Anchor,
+    /// Logical pixels from the anchored edge that windows should leave
+    /// free (a panel's thickness). 0: the surface itself avoids other
+    /// surfaces' zones. -1: it extends under them.
+    pub exclusive_zone: i32,
+    /// Distance from the anchored edges in logical pixels: top, right,
+    /// bottom, left.
+    pub margin: [i32; 4],
+    pub keyboard: KeyboardMode,
+    /// What the surface is for, such as `panel` or `notification`;
+    /// compositors use it in their rules.
+    pub namespace: String,
+}
+
+impl LayerOptions {
+    pub fn new(layer: Layer, anchor: Anchor) -> Self {
+        LayerOptions { layer, anchor, ..Default::default() }
+    }
+    pub fn exclusive_zone(mut self, z: i32) -> Self {
+        self.exclusive_zone = z;
+        self
+    }
+    /// Top, right, bottom, left.
+    pub fn margin(mut self, m: [i32; 4]) -> Self {
+        self.margin = m;
+        self
+    }
+    pub fn keyboard(mut self, k: KeyboardMode) -> Self {
+        self.keyboard = k;
+        self
+    }
+    pub fn namespace(mut self, n: impl Into<String>) -> Self {
+        self.namespace = n.into();
+        self
+    }
+}
+
+/// A monitor, as the window system describes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputInfo {
+    /// Connector name, such as `DP-3` (empty when the system gives none).
+    pub name: String,
+    pub description: String,
+    pub make: String,
+    pub model: String,
+    /// Top-left corner in the compositor's global space.
+    pub x: i32,
+    pub y: i32,
+    /// The current mode in physical pixels, and its refresh rate in
+    /// millihertz (0 when unknown).
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+    /// Integer scale factor.
+    pub scale: i32,
 }
 
 /// Events a backend reports.
@@ -96,6 +284,14 @@ pub enum PlatformEvent {
     Drop(Handle, Point, DragData),
     /// A drag started with `start_drag` ended; whether a target took it.
     DragEnded(Handle, bool),
+    /// The outputs changed (or were first described); every output now.
+    Outputs(Vec<OutputInfo>),
+    /// The compositor closed a layer surface; it will not be shown again.
+    SurfaceClosed(Handle),
+    /// The session is locked: only lock surfaces are visible.
+    Locked,
+    /// The compositor refused or ended the session lock.
+    LockFinished,
 }
 
 /// Wakes the event loop from another thread.
@@ -139,6 +335,9 @@ pub trait Backend {
     /// button is held; `DragEnded` follows (never, on a backend without
     /// drag and drop).
     fn start_drag(&mut self, _w: Handle, _data: DragData) {}
+    /// End the session lock (the app then closes its lock windows). A
+    /// backend without lock surfaces never locked, so it does nothing.
+    fn unlock_session(&mut self) {}
 }
 
 /// At most `MAX_SURROUNDING` bytes of `text` around the caret, on character
@@ -188,7 +387,17 @@ pub fn default_backend() -> std::io::Result<Box<dyn Backend>> {
 
 #[cfg(test)]
 mod tests {
-    use super::clip_surrounding;
+    use super::{Anchor, Layer, LayerOptions, WindowOptions, clip_surrounding};
+
+    #[test]
+    fn roles_other_backends_lack_are_refused_not_faked() {
+        assert!(WindowOptions::new("w").role_unsupported("X11").is_none());
+        let e = WindowOptions::new("p").layer(LayerOptions::new(Layer::Top, Anchor::BOTTOM)).role_unsupported("X11").unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+        assert!(e.to_string().contains("layer surfaces"));
+        assert_eq!(WindowOptions::new("l").lock().role_unsupported("Windows").unwrap().kind(), std::io::ErrorKind::Unsupported);
+        assert!((Anchor::LEFT | Anchor::RIGHT).contains(Anchor::RIGHT) && !Anchor::TOP.contains(Anchor::ALL));
+    }
 
     #[test]
     fn surrounding_text_is_clipped_around_the_caret() {

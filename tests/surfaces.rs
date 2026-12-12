@@ -75,6 +75,17 @@ fn a_closed_layer_surface_is_gone_and_the_app_is_told() {
     assert_eq!(h.app().events.last(), Some(&DisplayEvent::Closed(id)));
 }
 
+#[test]
+fn a_change_of_outputs_is_reported() {
+    let mut h = Headless::without_window(Shell::default(), 1.0);
+    let first = h.outputs()[0].clone();
+    let second = OutputInfo { name: "HEADLESS-2".into(), x: 1920, ..first.clone() };
+    h.set_outputs(vec![first.clone(), second.clone()]);
+    assert_eq!(h.app().outputs, vec![first, second.clone()]);
+    assert_eq!(h.outputs().len(), 2);
+    assert_eq!(h.app().events.last(), Some(&DisplayEvent::Outputs(h.outputs().to_vec())));
+}
+
 struct Locker {
     surfaces: Vec<WindowId>,
     events: Vec<DisplayEvent>,

@@ -209,6 +209,13 @@ fn name_rank(file: &str, script: &str) -> Option<u8> {
     words.contains(&script).then_some(3)
 }
 
+/// File names to try for each face (regular, medium, semibold, bold) of
+/// the family `name`: "Noto Sans" gives NotoSans-Regular.ttf, .otf, and so on.
+fn family_files(name: &str) -> [Vec<String>; 4] {
+    let stem: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    ["Regular", "Medium", "SemiBold", "Bold"].map(|style| ["ttf", "otf"].iter().map(|ext| format!("{stem}-{style}.{ext}")).collect())
+}
+
 fn font_dirs() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     if let Ok(extra) = std::env::var("WISP_FONT_DIR") {
@@ -282,6 +289,17 @@ impl Fonts {
             let path = index.get(&name.to_ascii_lowercase())?;
             f.load_file(path).ok()
         };
+        // A family named in the environment ("Noto Sans") comes before the
+        // built-in lists: its files are found by name, NotoSans-Regular.ttf
+        // and so on.
+        for (fam, var) in [(0usize, "WISP_FONT_FAMILY"), (1, "WISP_MONO_FAMILY")] {
+            if let Ok(name) = std::env::var(var) {
+                let faces = family_files(&name).map(|face| face.iter().find_map(|n| load(&mut f, n)));
+                if faces[0].is_some() {
+                    f.families[fam].faces = faces;
+                }
+            }
+        }
         if let Ok(p) = std::env::var("WISP_FONT") {
             if let Ok(id) = f.load_file(FsPath::new(&p)) {
                 f.families[0].faces[0] = Some(id);
@@ -537,6 +555,14 @@ mod tests {
     fn fonts() -> Option<Fonts> {
         let f = Fonts::system();
         f.has_fonts().then_some(f)
+    }
+
+    #[test]
+    fn a_family_name_becomes_its_file_names() {
+        let f = family_files("Noto Sans");
+        assert_eq!(f[0], ["NotoSans-Regular.ttf", "NotoSans-Regular.otf"]);
+        assert_eq!(f[3][0], "NotoSans-Bold.ttf");
+        assert_eq!(family_files("Hack")[2][1], "Hack-SemiBold.otf");
     }
 
     #[test]

@@ -1,16 +1,25 @@
 # wisp
 
-A native desktop app framework in pure Rust, built from scratch with **zero
-dependencies**. It is an alternative to Electron and Tauri that ships no
-browser engine and no WebView, and it runs on Linux, Windows and macOS. Its
-pieces are a windowing layer for each platform (the Wayland and X11 wire
-protocols spoken directly, Win32, and AppKit through the Objective-C
-runtime), a software renderer, a text engine with OpenType shaping and
-bidirectional text, PNG and zlib codecs, a flex layout engine, a widget set,
-screen-reader bridges, and a D-Bus client for desktop integration on
-Linux.
+wisp is a Rust framework for native desktop apps on Linux, Windows and macOS. The same Rust program handles input, lays out widgets and draws the window on the CPU. The crate has no dependencies and needs no browser or WebView.
 
 ![The widget gallery](docs/gallery-light.png)
+
+## Examples
+
+Use Rust 1.85 or newer. From the repository root, run the counter for a small working app, or open the gallery to try the widgets. The last two commands write images without opening a window.
+
+```sh
+cargo run --release --example gallery     # every widget
+cargo run --release --example todo        # timers, background I/O, 2 windows, shortcuts
+cargo run --release --example desktop     # notifications, file dialogs, links
+cargo run --release --example counter     # the smallest app
+cargo run --release --example raster_demo # the 2D renderer on its own, to a PNG
+cargo run --release --example gallery -- --png out.png   # render offscreen
+```
+
+## Writing an app
+
+An app stores its state in a type that implements [`App`](src/app.rs). The counter holds one number. Clicking a button sends a `Msg::Add` message with either `1` or `-1`. The `update` method adds that amount, and `view` describes the controls and the new value.
 
 ```rust,no_run
 use wisp::prelude::*;
@@ -44,123 +53,11 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-## Why
+After the first layout, wisp calls `view` when the app receives a message. Hovering, moving focus, scrolling or blinking the caret can repaint a widget without rebuilding the view.
 
-Electron and Tauri both put a web engine between your code and the screen.
-Each cost of that choice shaped one of wisp's decisions:
+### Timers, tasks and windows
 
-| Downside | Electron | Tauri | wisp |
-|---|---|---|---|
-| Runtime shipped with every app | Chromium + Node.js | none, but needs the system WebView (WebKitGTK on Linux) | none: one binary. On Linux it links only the C library (libc, libm, libgcc_s); on Windows and macOS, only the system's own libraries and frameworks |
-| Memory | a browser per app (several processes) | a WebView process plus the Rust host | one process; pixels go straight into shared memory buffers |
-| Two languages, a bridge between them | JS ↔ Node IPC | JS ↔ Rust over serialized IPC | one language; UI events are plain Rust enums, with no serialization |
-| Rendering differs across machines | consistent (bundled engine) | depends on each OS's WebView version | own renderer and text engine: same pixels everywhere |
-| Dependency tree / build time | npm tree | hundreds of crates | empty `[dependencies]` |
-| Idle cost | Chromium and Node event loops | WebView event loop | zero wakeups when nothing changes |
-| Attack surface | full browser + Node APIs | WebView + IPC allowlist | no HTML/JS interpreter at all |
-
-More detail on each decision is in [DESIGN.md](DESIGN.md).
-
-## Measured
-
-These numbers come from release builds on x86_64 Linux (Rust 1.96),
-measured on 7 December 2026. The on-screen numbers come from a headless
-sway session (medians of 11 starts). `WISP_STATS=1` prints per-frame
-timings and the number of pixels redrawn, so you can check them yourself.
-
-| | |
-|---|---|
-| Binary size, `examples/counter` | 1.28 MiB (`--release`), 1.13 MiB (`--profile tiny`) |
-| Binary size, `examples/gallery` (every widget) | 1.39 MiB, 1.21 MiB tiny |
-| Binary size, `examples/desktop` (with D-Bus) | 1.35 MiB, 1.19 MiB tiny |
-| Process start to first frame presented | 2.8 ms counter, 9.6 ms gallery |
-| Resident memory | 10.6 MiB counter (320×240), 15.4 MiB gallery (980×760) |
-| Idle (counter, 5 s) | 0 CPU ticks, 0 context switches |
-| Animated spinner in the gallery | redraws 320–380 px per frame (just its box), 0.03 ms per frame |
-| Full repaint, gallery at 980×760 | about 4.3 ms on one core (`gallery --bench`) |
-
-## Features
-
-- **Platforms**: Linux through native Wayland (xdg-shell) and X11 backends,
-  Windows through Win32, and macOS through AppKit, each written against the
-  platform's own interfaces with no library in between. Includes multiple
-  windows, HiDPI (integer and fractional scaling), server-side decorations
-  where offered, a built-in client-side title bar and frame where not,
-  interactive move and resize, minimize and maximize, and cursor shapes.
-- **Rendering**: anti-aliased paths (fills and strokes; lines, quadratic and
-  cubic curves, arcs), rounded rectangles with per-corner radii, borders,
-  Gaussian box shadows, linear and radial gradients, and images with
-  bilinear filtering. Every frame is diffed against the last one and only
-  the changed pixels are drawn and sent to the compositor.
-- **Text**: TrueType, CFF and CFF2 outlines (including TrueType
-  collections and variable CFF2 fonts), OpenType layout (GSUB and GPOS)
-  with shapers for Arabic and Syriac, Hebrew, Thai and Lao, and the nine
-  Indic scripts, the Unicode bidirectional algorithm (UAX #9), line
-  breaking (UAX #14) and grapheme clusters (UAX #29) from Unicode 18 data,
-  and colour emoji (COLR v0 and v1, CBDT, sbix). Carets, selection and
-  arrow keys follow bidirectional text. Subpixel-positioned glyph cache,
-  synthetic bold, alignment, hit testing, and system font discovery with
-  fallback fonts chosen by script.
-- **Images**: PNG decoding (all color types, bit depths, interlacing,
-  transparency) and encoding, with its own DEFLATE implementation.
-- **Layout**: flex rows and columns (gap, padding, alignment, justification,
-  wrapping), stacks, containers and spacers. Sizes are `Shrink`, `Fill`,
-  `Portion(n)` or `Px(n)`.
-- **Widgets**: text, buttons (5 variants), icon buttons, checkboxes,
-  switches, radio buttons, sliders, progress bars, spinners, single- and
-  multi-line text inputs with selection and clipboard, scroll views, a
-  virtual list that only builds visible rows (100 000 rows in the gallery),
-  images, vector icons, a free-form `canvas`, and dividers.
-- **Input**: pointer with click counting, wheel, keyboard focus and Tab
-  order, layout-aware keyboard (parses the compositor's XKB keymap on
-  Linux), key repeat, the clipboard on every backend, and input methods
-  with their composition shown in the text field: text-input-v3 on
-  Wayland, IBus on X11, IMM on Windows and `NSTextInputClient` on macOS.
-  The Windows and macOS backends handle dead keys themselves; on Linux the
-  input method does.
-- **Drag and drop** of text and files, into and out of the app: the
-  Wayland data device, XDND on X11, OLE on Windows and AppKit's dragging on
-  macOS. Widgets choose what they take and what they drag out.
-- **Accessibility**: every widget describes itself in an accessibility
-  tree (role, name, value, states, text and selection, actions), which a
-  bridge serves to screen readers: AT-SPI2 on Linux (checked with Orca),
-  UI Automation on Windows and NSAccessibility on macOS.
-- **App runtime**: Elm-style `update`/`view`, `Ctx::after` timers,
-  `Ctx::spawn` background tasks, `Proxy` for sending messages from any
-  thread, light and dark themes.
-- **Desktop integration** (`wisp::desktop`): notifications, native
-  open/save dialogs, opening URLs and showing a file in the file manager. On Linux these go over D-Bus to the
-  XDG desktop portal (which works in Flatpak) and the notification server,
-  and `wisp::dbus` gives low-level access to any other service; on Windows
-  through the shell; on macOS through AppKit's panels, Launch Services and
-  AppleScript.
-- **Add-ons**: crates outside wisp can add what it leaves out, such as a
-  webview, and share its event loop through `wisp::ext`. wisp itself keeps
-  no dependencies; an add-on brings its own.
-- **Testing**: `Headless` runs any app without a display. You can inject
-  clicks and typing, read pixels and damage, read the accessibility tree,
-  and save PNGs. The repository's tests use it. CI also drives the real
-  backends on GitHub's Windows and macOS runners (see `ci/`).
-
-## Examples
-
-```sh
-cargo run --release --example gallery     # every widget
-cargo run --release --example todo        # timers, background I/O, 2 windows, shortcuts
-cargo run --release --example desktop     # notifications, file dialogs, links
-cargo run --release --example counter     # the smallest app
-cargo run --release --example raster_demo # the 2D renderer on its own, to a PNG
-cargo run --release --example gallery -- --png out.png   # render offscreen
-```
-
-## Writing an app
-
-An app is a state type that implements [`App`](src/app.rs): `update` handles a
-message and `view` describes the UI for the current state. `view` runs only
-after a message. Hover, focus, caret blinking and scrolling repaint without
-calling it.
-
-Effects go through `Ctx`:
+Use `Ctx` when an update needs to do more than change the application's state. A timer or background task can send back a message. A `Proxy` also lets a thread you created send messages to the app.
 
 ```rust,no_run
 # use wisp::prelude::*;
@@ -177,7 +74,9 @@ cx.set_clipboard("copied");
 # }
 ```
 
-Custom drawing uses the same painter as the widgets:
+### Custom drawing
+
+A `canvas` uses the same painter as the built-in widgets. This example closes a five-pointed star and fills it with gold.
 
 ```rust,no_run
 # use wisp::prelude::*;
@@ -191,7 +90,9 @@ canvas(move |cx, _size| cx.painter.path(&star, None, Color::hex(0xf5b400))).size
 # }
 ```
 
-Apps are testable without a display:
+### Tests without a display
+
+`Headless` can send clicks and text, inspect the pixels that changed, read the accessibility tree and save a snapshot.
 
 ```rust,no_run
 # use wisp::prelude::*;
@@ -203,13 +104,71 @@ h.type_text(WindowId::MAIN, "hello");
 h.save_png(WindowId::MAIN, "snapshot.png").unwrap();
 ```
 
+## How wisp draws a window
+
+The platform backend opens a native window. Your Rust code passes messages as ordinary enums within one process. wisp compares each frame with the last one and sends only the changed pixels to the compositor. When nothing changes, the app can sleep until an event arrives.
+
+The executable uses system libraries. On Linux it links to `libc`, `libm` and `libgcc_s`. On Windows and macOS it calls the operating system's libraries and frameworks. An extension can share the event loop through `wisp::ext` and bring its own dependencies, for example to add a webview. [DESIGN.md](DESIGN.md) explains these choices.
+
+## Features
+
+### Windows, layout and widgets
+
+The Linux backends speak Wayland (xdg-shell) and X11 directly. Windows uses Win32 and macOS uses AppKit through the Objective-C runtime. Each backend supports multiple windows, integer and fractional display scaling, cursor shapes, moving, resizing, minimizing and maximizing. wisp draws its own title bar and frame when the system does not provide them.
+
+Use rows, columns, stacks, containers and spacers to lay out a view. Flex layouts support gaps, padding, wrapping, alignment and justification. Size elements with `Shrink`, `Fill`, `Portion(n)` or `Px(n)`.
+
+Text fields support selection, the clipboard and one or more lines. The other widgets include text, five button styles, icon buttons, checkboxes, switches, radio buttons, sliders, progress bars, spinners, scroll views, images, vector icons, dividers and a drawing canvas. The virtual list builds only the visible rows. The gallery uses it for 100,000 entries.
+
+### Graphics and type
+
+The renderer draws anti-aliased fills and strokes, including lines, quadratic and cubic curves and arcs. It supports rounded corners with separate radii, borders, Gaussian box shadows, linear and radial gradients and bilinear image filtering. The PNG codec handles all color types, bit depths, interlacing and transparency. It includes its own DEFLATE implementation for reading and writing PNG files.
+
+wisp discovers system fonts and chooses fallback fonts by script. It reads TrueType, CFF and CFF2 outlines, including TrueType collections and variable CFF2 fonts. It caches glyphs at subpixel positions and supports synthetic bold, alignment, hit testing and color emoji in COLR v0 and v1, CBDT and sbix.
+
+OpenType shaping uses GSUB and GPOS with support for Arabic, Syriac, Hebrew, Thai, Lao and nine Indic scripts. Unicode 18 data supplies bidirectional layout (UAX #9), line breaks (UAX #14) and grapheme boundaries (UAX #29). The caret, selection and arrow keys follow bidirectional text.
+
+### Input and accessibility
+
+Widgets handle clicks, click counts, the mouse wheel, key repeat, keyboard focus, Tab order and clipboard operations. On Linux, wisp reads the compositor's XKB keymap. Input methods display the text being composed inside the field. Windows and macOS handle dead keys in the backend. Linux delegates them to the input method.
+
+Each widget describes its role, name, value, state, text, selection and actions in the accessibility tree. Widgets can also choose which files and text they accept or offer in a drag.
+
+| Platform | Input method | Drag and drop | Screen readers |
+| --- | --- | --- | --- |
+| Wayland | text-input-v3 | Wayland data device | AT-SPI2 |
+| X11 | IBus | XDND | AT-SPI2 |
+| Windows | IMM | OLE | UI Automation |
+| macOS | `NSTextInputClient` | AppKit | NSAccessibility |
+
+### Desktop services
+
+`wisp::desktop` lets you show notifications, open native file dialogs, open URLs and reveal files in the file manager. On Linux, it talks to the XDG desktop portal and notification server over D-Bus. The portal also works in Flatpak. Use `wisp::dbus` for other services. Windows uses the shell, and macOS uses AppKit panels, Launch Services and AppleScript.
+
+The runtime supports light and dark themes.
+
+## Measured
+
+The figures below come from release builds on x86_64 Linux with Rust 1.96 on 7 December 2026. The on-screen measurements are medians of 11 starts in a headless sway session. Set `WISP_STATS=1` to print frame timings and the number of pixels redrawn.
+
+| Measurement | Result |
+|---|---|
+| Binary size, `examples/counter` | 1.28 MiB (`--release`), 1.13 MiB (`--profile tiny`) |
+| Binary size, `examples/gallery` (every widget) | 1.39 MiB, 1.21 MiB tiny |
+| Binary size, `examples/desktop` (with D-Bus) | 1.35 MiB, 1.19 MiB tiny |
+| Process start to first frame presented | 2.8 ms counter, 9.6 ms gallery |
+| Resident memory | 10.6 MiB counter (320×240), 15.4 MiB gallery (980×760) |
+| Idle (counter, 5 s) | 0 CPU ticks, 0 context switches |
+| Animated spinner in the gallery | redraws 320–380 px per frame (just its box), 0.03 ms per frame |
+| Full repaint, gallery at 980×760 | about 4.3 ms on one core (`gallery --bench`) |
+
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
-| `WISP_BACKEND=wayland\|x11` | Linux: force a backend (default: Wayland if available, then X11) |
-| `WISP_CSD=1` | Linux: draw wisp's own title bar even where the compositor offers decorations |
-| `WISP_SCALE=1.5` | X11: scale factor (default: from `Xft.dpi`) |
+| `WISP_BACKEND=wayland\|x11` | Choose the Linux backend. By default wisp tries Wayland first, then X11. |
+| `WISP_CSD=1` | On Linux, draw wisp's own title bar even where the compositor offers decorations |
+| `WISP_SCALE=1.5` | Set the X11 scale factor. The default comes from `Xft.dpi`. |
 | `WISP_FONT=/path/font.ttf` | Main UI font |
 | `WISP_FONT_DIR=/path` | Extra directory to search for fonts |
 | `WISP_STATS=1` | Print per-frame timings |
@@ -233,64 +192,37 @@ ci/                 the checks GitHub's Windows and macOS runners run against th
 tools/              gen_unicode.py, which writes text/unicode_data.rs from the Unicode data files
 ```
 
-About 34 000 lines, 2 000 of them generated tables. `unsafe` is used where
-wisp calls the operating system: `platform/linux/sys.rs` (the syscalls
-that std does not wrap), the Windows and macOS backends and their
-`desktop` modules (system libraries, COM and the Objective-C runtime), and
-one file descriptor in `wayland.rs`. Each block has a `SAFETY:` comment,
-and the crate denies `unsafe_op_in_unsafe_fn`.
+About 2,000 of the roughly 34,000 lines are generated tables. Unsafe Rust is concentrated in operating system calls, including Linux system calls in `platform/linux/sys.rs`, a file descriptor in `wayland.rs` and the Windows and macOS system interfaces. Each unsafe block has a `SAFETY:` comment. The crate denies `unsafe_op_in_unsafe_fn`.
 
 ## Status and limitations
 
-wisp is young. How far each platform has been checked:
+### Platform testing
 
-- **Linux** by hand on sway and X11 (Xvfb), with Orca and pyatspi for
-  screen readers, IBus and a test Wayland input method, and a GTK app for
-  drag and drop; the counter has also run on KWin.
-- **Windows** by hand under Wine 11, and on GitHub's Windows Server 2025
-  runner in CI: the tests, and a .NET UI Automation client reading and
-  driving a running app (`ci/uia.cs`).
-- **macOS** only on GitHub's macOS 26 runner (Apple silicon) in CI, with
-  input posted through Core Graphics: windows, keys and dead keys, the
-  clipboard, drags in and out, a screen-reader client through the
-  accessibility API, and the open and save panels (`ci/macos.sh`).
-- Nobody has used wisp yet with Narrator, NVDA or VoiceOver, or with a
-  real input method on Windows or macOS. Intel Macs and Windows on Arm
-  have not been tried.
+- **Linux.** Manual tests covered sway and X11 under Xvfb, Orca and pyatspi, IBus, a Wayland test input method and drag and drop with a GTK app. The counter also ran on KWin.
+- **Windows.** Testing included Wine 11 and GitHub's Windows Server 2025 runner. A [.NET UI Automation client](ci/uia.cs) reads and controls a running app.
+- **macOS.** The [CI test](ci/macos.sh) runs on Apple silicon with macOS 26. It posts input through Core Graphics and exercises windows, keys, dead keys, the clipboard, drag and drop in both directions, accessibility and the open and save panels.
 
-The following are not done yet:
+Testing has yet to cover Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
 
-- **Text**: no Universal Shaping Engine, so Khmer, Myanmar, Sinhala,
-  Tibetan and similar scripts get only the default shaper, and Mongolian,
-  N'Ko and Adlam the Arabic one; no Hangul jamo composition. Thai, Lao,
-  Khmer and Myanmar break lines only at spaces and punctuation (no
-  dictionary). A paragraph takes its direction from its first strong
-  character, with no override. Variable TrueType fonts are drawn at their
-  default instance, and variation sequences are ignored. Colour fonts use
-  their first palette, without SVG glyphs or JPEG and TIFF in `sbix`.
-- **Input methods**: on X11 only IBus (no XIM). The candidate list is the
-  input method's own window. Screen readers are not told about text being
-  composed.
-- **Accessibility**: no heading, link, table, menu or tab roles; assistive
-  technology cannot replace a field's text, and a range of text reports
-  its whole field's bounds (the tree has no glyph positions). wisp does not
-  forward keys to the AT-SPI registry, so on Wayland compositors without
-  an accessibility keyboard monitor Orca does not hear what is typed.
-- **Drag and drop**: text and files only, copy only. No drag image on
-  Linux and Windows.
-- **Desktop integration**: on macOS notifications come through AppleScript,
-  so they show Script Editor as their sender, and a shown one cannot be
-  replaced (an app's own notifications need it bundled and signed). On
-  Windows they are notification-area balloons. On Linux only the KDE
-  portal backend and a freedesktop notification server have been tried.
-- **Rendering** is on the CPU. That is quick for application UIs, but it is
-  not meant for full-screen 4K animation.
-- **X11**: core cursor font, no MIT-SHM, and clipboard and drag transfers
-  over ~256 KB (INCR) are not supported. Frames are paced by a 60 Hz timer.
-- **Wayland**: no popups or subsurfaces (overlays draw inside the window).
-- **Windows**: while a window is resized through the system frame, its
-  content is redrawn only when the button is released. 64-bit only.
+### Text and accessibility limits
+
+Khmer, Myanmar, Sinhala and Tibetan use the default shaper because wisp lacks the Universal Shaping Engine. Mongolian, N'Ko and Adlam use the Arabic shaper. Hangul jamo composition is unavailable. Thai, Lao, Khmer and Myanmar break lines only at spaces and punctuation. The first strong character sets the paragraph direction, with no override.
+
+Variable TrueType fonts use the default instance. wisp ignores variation sequences and uses the first color palette. It cannot draw SVG glyphs or JPEG and TIFF images in `sbix`.
+
+X11 supports IBus only, with no XIM support. The input method displays its own candidate window. Screen readers do not receive text while it is being composed. On Wayland, Orca needs a compositor with an accessibility keyboard monitor to hear typing because wisp does not forward keys to the AT-SPI registry.
+
+The accessibility tree lacks heading, link, table, menu and tab roles. Assistive technology cannot replace a field's text. A text range reports the bounds of the whole field because the tree stores no glyph positions.
+
+### Window and desktop limits
+
+- Drag and drop copies text and files. Linux and Windows show no drag image.
+- On macOS, Script Editor appears as the sender of AppleScript notifications. Once displayed, a notification cannot be replaced. Sending notifications under an app's own name requires a signed app bundle. Windows uses notification-area balloons. Linux tests covered the KDE portal and a freedesktop notification server.
+- CPU rendering targets application interfaces. Full-screen 4K animation is outside its intended use.
+- X11 paces frames at 60 Hz and uses the core cursor font. It lacks MIT-SHM and the INCR protocol for clipboard and drag transfers over roughly 256 KB.
+- Wayland draws overlays inside the window and has no popups or subsurfaces.
+- Windows requires a 64-bit system. During a resize through the system frame, the window redraws when you release the mouse button.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+wisp uses the [MIT License](LICENSE).

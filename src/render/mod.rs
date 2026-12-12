@@ -336,11 +336,16 @@ impl<'a> Painter<'a> {
         let mut glyphs = Vec::with_capacity(layout.glyphs.len());
         let mut h = FxHasher::default();
         h.write_u8(4);
+        // Horizontal extent of the glyph origins: alignment moves glyphs
+        // inside the layout box, outside `layout.size` (the natural width).
+        let (mut gx_min, mut gx_max) = (f32::INFINITY, f32::NEG_INFINITY);
         for line in &layout.lines {
             for g in &layout.glyphs[line.glyphs.clone()] {
                 if g.space {
                     continue;
                 }
+                gx_min = gx_min.min(g.x + g.offset.x);
+                gx_max = gx_max.max(g.x + g.offset.x);
                 let x = (o.x + g.x + g.offset.x) * s;
                 let y = ((o.y + line.baseline + g.offset.y) * s).round() as i32;
                 h.write_u32(g.face as u32 | (g.id as u32) << 16);
@@ -356,7 +361,10 @@ impl<'a> Painter<'a> {
         color.hash(&mut h);
         h.write_u8(layout.synth_bold as u8);
         let pad = layout.font_size * 0.5;
-        let bounds = self.dev(Rect::new(origin.x - pad, origin.y - pad, layout.size.w + 2.0 * pad, layout.size.h + 2.0 * pad));
+        // A glyph's ink lies within about one em of its origin.
+        let left = gx_min.min(0.0);
+        let right = (gx_max + layout.font_size).max(layout.size.w);
+        let bounds = self.dev(Rect::new(origin.x + left - pad, origin.y - pad, right - left + 2.0 * pad, layout.size.h + 2.0 * pad));
         self.push(DrawCmd::Glyphs { glyphs, px, color, bold: layout.synth_bold }, bounds, h);
     }
 

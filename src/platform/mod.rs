@@ -51,6 +51,10 @@ pub struct WindowOptions {
     /// a surface that catches clicks outside a popup. Implies `transparent`.
     /// On Wayland it costs one pixel of buffer, scaled to its size.
     pub invisible: bool,
+    /// Pointer input passes through the window to whatever is below it, as
+    /// for an on-screen display or a notification. Wayland only (an empty
+    /// input region); the other backends ignore it.
+    pub click_through: bool,
 }
 
 impl WindowOptions {
@@ -67,6 +71,7 @@ impl WindowOptions {
             output: None,
             transparent: false,
             invisible: false,
+            click_through: false,
         }
     }
     pub fn size(mut self, w: f32, h: f32) -> Self {
@@ -114,6 +119,10 @@ impl WindowOptions {
     }
     pub fn invisible(mut self, i: bool) -> Self {
         self.invisible = i;
+        self
+    }
+    pub fn click_through(mut self, c: bool) -> Self {
+        self.click_through = c;
         self
     }
     /// The error a backend returns for a role it does not have.

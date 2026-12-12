@@ -602,7 +602,7 @@ impl Wayland {
                 return Err(err("the Wayland compositor did not answer"));
             }
             let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, left.as_millis() as i32)?;
+            sys::poll_fds(&mut p, sys::timeout_ms(left))?;
             self.conn.read()?;
             self.dispatch()?;
         }
@@ -1666,7 +1666,7 @@ impl Backend for Wayland {
                 return fail(self, "the Wayland compositor never configured the window");
             }
             let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, left.as_millis() as i32)?;
+            sys::poll_fds(&mut p, sys::timeout_ms(left))?;
             self.conn.read()?;
             self.dispatch()?;
         }
@@ -1834,7 +1834,7 @@ impl Backend for Wayland {
             }
             let ms = match deadline {
                 None => -1,
-                Some(d) => d.saturating_duration_since(now).as_millis().div_ceil(1).min(i32::MAX as u128) as i32,
+                Some(d) => sys::timeout_ms(d.saturating_duration_since(now)),
             };
             let ms = if self.events.is_empty() { ms } else { 0 };
             let mut p = [PollFd { fd: self.conn.sock.as_raw_fd(), events: POLLIN, revents: 0 }, PollFd { fd: self.wake_r.as_raw_fd(), events: POLLIN, revents: 0 }];

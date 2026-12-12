@@ -146,6 +146,13 @@ pub fn recv_with_fds(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io:
 }
 
 /// Wait for readiness. `timeout_ms < 0` blocks indefinitely.
+/// A `poll` timeout for `d`, rounded up to whole milliseconds. Rounding
+/// down (`as_millis`) wakes before the deadline, and the last partial
+/// millisecond then becomes `poll(0)` in a loop: a busy wait.
+pub fn timeout_ms(d: std::time::Duration) -> i32 {
+    d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+}
+
 pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
     loop {
         // SAFETY: `fds` is a valid, exclusively borrowed slice of PollFd.
@@ -286,7 +293,7 @@ pub fn read_all_timeout(fd: &OwnedFd, timeout: std::time::Duration, limit: usize
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard transfer timed out"));
                 }
                 let mut p = [PollFd { fd: fd.as_raw_fd(), events: POLLIN, revents: 0 }];
-                poll_fds(&mut p, left.as_millis().min(i32::MAX as u128) as i32)?;
+                poll_fds(&mut p, timeout_ms(left))?;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),

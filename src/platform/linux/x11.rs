@@ -549,7 +549,7 @@ impl X11 {
                 return Err(err("X server did not answer"));
             }
             let mut p = [PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, left.as_millis() as i32)?;
+            sys::poll_fds(&mut p, sys::timeout_ms(left))?;
             self.read_some()?;
         }
         Ok(())
@@ -1097,7 +1097,7 @@ impl X11 {
                 return None;
             }
             let mut p = [PollFd { fd: self.s.fd(), events: POLLIN, revents: 0 }];
-            sys::poll_fds(&mut p, left.as_millis() as i32).ok()?;
+            sys::poll_fds(&mut p, sys::timeout_ms(left)).ok()?;
             self.read_some().ok()?;
         }
     }
@@ -1569,7 +1569,7 @@ impl Backend for X11 {
                 let d = t + XDND_FINISH_WAIT;
                 deadline = Some(deadline.map_or(d, |x| x.min(d)));
             }
-            let ms = deadline.map(|d| d.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32).unwrap_or(-1);
+            let ms = deadline.map(|d| sys::timeout_ms(d.saturating_duration_since(now))).unwrap_or(-1);
             let ms = if self.events.is_empty() { ms } else { 0 };
             // IBus's socket is polled only when IBus is in use.
             let ibus_fd = self.ibus.as_ref().map_or(-1, |ib| ib.fd());

@@ -97,6 +97,9 @@ impl Backend for Linux {
     fn start_drag(&mut self, w: Handle, data: DragData) {
         self.display.start_drag(w, data);
     }
+    fn unlock_session(&mut self) {
+        self.display.unlock_session();
+    }
 }
 
 /// Connect to the session's display server: Wayland when `WAYLAND_DISPLAY`

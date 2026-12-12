@@ -651,6 +651,9 @@ fn create_window(class: &[u16], title: &[u16], style: u32, w: i32, h: i32, paren
 
 impl Backend for Windows {
     fn create_window(&mut self, opts: &WindowOptions) -> io::Result<Handle> {
+        if let Some(e) = opts.role_unsupported("Windows") {
+            return Err(e);
+        }
         let frameless = !opts.decorations && opts.resizable;
         let style = match (opts.decorations, opts.resizable) {
             (_, true) => WS_OVERLAPPEDWINDOW,

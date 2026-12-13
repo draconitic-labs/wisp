@@ -321,6 +321,8 @@ struct Win {
     dest_sent: (i32, i32),
     opaque_sent: (i32, i32),
     frame_pending: bool,
+    /// When the last buffer was committed ([`PACE`]).
+    last_present: Option<Instant>,
     slots: Vec<Slot>,
     cursor: Cursor,
 }
@@ -427,6 +429,12 @@ pub struct Wayland {
 use dnd::TEXT_MIMES;
 /// Logical pixels scrolled per wheel notch.
 const WHEEL_STEP: f32 = 48.0;
+/// Presents closer together than this are a burst, paced by frame
+/// callbacks. Longer than the refresh interval of any display down to
+/// 20 Hz, so a burst never presents faster than the display. A present
+/// later than this after the last one gets no callback; the one after it
+/// then waits for none, which for presents this far apart moves none.
+const PACE: Duration = Duration::from_millis(50);
 const ARGB8888: u32 = 0;
 
 fn cursor_shape(c: Cursor) -> u32 {
@@ -1639,6 +1647,7 @@ impl Backend for Wayland {
                 dest_sent: (-1, -1),
                 opaque_sent: (0, 0),
                 frame_pending: false,
+                last_present: None,
                 slots: Vec::new(),
                 cursor: Cursor::Default,
             },
@@ -1793,7 +1802,16 @@ impl Backend for Wayland {
         }
         slot.busy = true;
         let (surface, buffer, scale) = (w.surface, slot.buffer, w.applied_scale);
-        w.frame_pending = true;
+        // A frame callback paces presents that come in a burst (input, an
+        // animation) to the display. A present long after the last one (a
+        // timer's: a clock, a sensor) needs no pacing, and its callback's
+        // `done` would wake the app once more for nothing. Within a burst,
+        // every present from the third on waits for the display as before:
+        // at most one present more than with a callback on every present.
+        let now = Instant::now();
+        let burst = w.last_present.is_some_and(|t| now - t < PACE);
+        w.last_present = Some(now);
+        w.frame_pending = burst;
         self.conn.send(surface, 1, &[Arg::U(buffer), Arg::I(0), Arg::I(0)]);
         for r in &rects {
             if cver >= 4 {
@@ -1803,8 +1821,10 @@ impl Backend for Wayland {
                 self.conn.send(surface, 2, &[Arg::I(l.x), Arg::I(l.y), Arg::I(l.w), Arg::I(l.h)]);
             }
         }
-        let cb = self.new_id(Obj::Frame(h));
-        self.conn.send(surface, 3, &[Arg::U(cb)]);
+        if burst {
+            let cb = self.new_id(Obj::Frame(h));
+            self.conn.send(surface, 3, &[Arg::U(cb)]);
+        }
         self.conn.send(surface, 6, &[]);
     }
 

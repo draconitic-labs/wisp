@@ -1,6 +1,7 @@
 //! A slider's `on_release`: once when a press on it ends, and after each key step; never for a
 //! hover or for a release that began elsewhere.
 
+use wisp::event::{MouseButton, PointerKind};
 use wisp::prelude::*;
 use wisp::ui::access::Role;
 
@@ -48,9 +49,11 @@ fn release_follows_a_press_and_each_key_step() {
     h.pointer(w, PointerKind::Up(MouseButton::Left), at(50.0));
     assert_eq!(h.app().log.last(), Some(&Msg::Released(50.0)));
 
-    // Focused by the press: a key step changes and releases.
+    // Focused with Tab (a press doesn't focus it): a key step changes and releases.
+    let key = |k| KeyEvent { key: k, text: None, mods: Default::default(), repeat: false };
+    h.key(w, key(Key::Tab));
     let n = h.app().log.len();
-    h.key(w, KeyEvent { key: Key::Right, text: None, mods: Default::default(), repeat: false });
+    h.key(w, key(Key::Right));
     assert_eq!(h.app().log[n..], [Msg::Moved(51.0), Msg::Released(51.0)]);
 
     // A press elsewhere released over the slider.

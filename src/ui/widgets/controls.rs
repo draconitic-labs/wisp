@@ -345,11 +345,12 @@ pub struct Slider<M> {
     max: f32,
     step: f32,
     on_change: Option<Box<dyn Fn(f32) -> M>>,
+    on_release: Option<Box<dyn Fn(f32) -> M>>,
 }
 
 impl<M> Slider<M> {
     pub fn new(min: f32, max: f32, value: f32) -> Self {
-        Slider { value, min, max: if max > min { max } else { min + 1.0 }, step: 0.0, on_change: None }
+        Slider { value, min, max: if max > min { max } else { min + 1.0 }, step: 0.0, on_change: None, on_release: None }
     }
     /// Snap to multiples of `step` (0 = continuous).
     pub fn step(mut self, s: f32) -> Self {
@@ -359,6 +360,17 @@ impl<M> Slider<M> {
     pub fn on_change(mut self, f: impl Fn(f32) -> M + 'static) -> Self {
         self.on_change = Some(Box::new(f));
         self
+    }
+    /// Where a value is final: the left button is released after a press on the slider, or a key
+    /// stepped it (Qt's `pressed` going false and Plasma's key steps). Needs `on_change`.
+    pub fn on_release(mut self, f: impl Fn(f32) -> M + 'static) -> Self {
+        self.on_release = Some(Box::new(f));
+        self
+    }
+    fn released(&self, cx: &mut EventCx<M>) {
+        if let Some(f) = &self.on_release {
+            cx.emit(f(self.value));
+        }
     }
     fn snap(&self, v: f32) -> f32 {
         let v = v.clamp(self.min, self.max);
@@ -417,7 +429,12 @@ impl<M> Widget<M> for Slider<M> {
                     self.set_from_x(cx, p.pos.x, size.w);
                     true
                 }
-                PointerKind::Up(MouseButton::Left) => true,
+                PointerKind::Up(MouseButton::Left) => {
+                    if cx.has_capture() {
+                        self.released(cx);
+                    }
+                    true
+                }
                 _ => false,
             },
             Event::Key(k) => {
@@ -434,6 +451,7 @@ impl<M> Widget<M> for Slider<M> {
                 if let Some(f) = &self.on_change {
                     cx.emit(f(v));
                 }
+                self.released(cx);
                 cx.request_paint();
                 true
             }

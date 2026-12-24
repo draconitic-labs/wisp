@@ -216,6 +216,7 @@ impl Fonts {
     }
 
     fn layout_uncached(&mut self, text: &str, s: &TextStyle, max_width: Option<f32>) -> TextLayout {
+        let s = &TextStyle { size: self.text_size(s.size), ..*s };
         let mut out = TextLayout { font_size: s.size, ..Default::default() };
         let Some((primary, synth)) = self.primary(s) else {
             out.size = Size::new(0.0, s.size * s.line_height);
@@ -403,7 +404,17 @@ impl Fonts {
             let font = self.face(face);
             return font.advance(font.glyph_index(' ').unwrap_or(0)) * k * 4.0;
         }
-        g.x_advance as f32 * k + if g.x_advance != 0 { cx.embolden } else { 0.0 }
+        // Hinted text advances as in Qt, so it spaces glyphs as KDE apps
+        // do: FreeType's linear advance cut to 64ths of a pixel, plus the
+        // shaper's adjustment (kerning) scaled as HarfBuzz scales it.
+        let advance = if self.hinted(cx.style.size) && g.x_advance != 0 {
+            let font = self.face(face);
+            let nominal = font.advance(g.id) as i32;
+            super::hint::linear_advance(nominal, cx.style.size, font.units_per_em) + super::hint::scaled_adjustment(g.x_advance - nominal, cx.style.size, font.units_per_em)
+        } else {
+            g.x_advance as f32 * k
+        };
+        advance + if g.x_advance != 0 { cx.embolden } else { 0.0 }
     }
 
     /// Lay out one line: levels by rule L1, runs shaped and put in visual

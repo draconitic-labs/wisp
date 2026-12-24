@@ -423,6 +423,36 @@ impl Target<'_> {
         }
     }
 
+    /// Blend a subpixel coverage mask ([`crate::text::GlyphImage::lcd`])
+    /// tinted with `color` at integer position. Each colour channel of an
+    /// opaque pixel takes its own coverage, as Qt blends subpixel text;
+    /// translucent pixels, whose final background is unknown, take the
+    /// plain coverage instead. With `gamma`, opaque pixels blend in linear
+    /// light.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_lcd_mask(&mut self, mask: &[u32], mw: i32, mh: i32, x: i32, y: i32, color: Color, gamma: bool) {
+        let dst = IRect::new(x, y, mw, mh).intersect(&self.clip);
+        if dst.is_empty() {
+            return;
+        }
+        let c = color.premul();
+        let linear = gamma.then(|| (color, LinearLut::get()));
+        for yy in dst.y..dst.bottom() {
+            let mrow = &mask[((yy - y) * mw) as usize..((yy - y + 1) * mw) as usize];
+            let row = self.row(yy);
+            for xx in dst.x..dst.right() {
+                let m = mrow[(xx - x) as usize];
+                if m & 0x00ff_ffff != 0 {
+                    let d = &mut row[xx as usize];
+                    *d = match linear {
+                        Some((color, lut)) if *d >> 24 == 255 => lut.blend(*d, color, m),
+                        _ => lcd_blend(*d, c, m),
+                    };
+                }
+            }
+        }
+    }
+
     /// Draw premultiplied pixels `src` (sw×sh) scaled into device rect `r`
     /// with bilinear filtering, optional rounded corners and opacity.
     #[allow(clippy::too_many_arguments)]
@@ -622,6 +652,66 @@ fn accumulate_line(acc: &mut [f32], stride: usize, w: f32, h: usize, p0: Point, 
     }
 }
 
+/// One pixel of [`Target::draw_lcd_mask`]: `m` is `grey << 24 | r << 16 |
+/// g << 8 | b` coverage, `c` premultiplied.
+#[inline]
+fn lcd_blend(d: u32, c: u32, m: u32) -> u32 {
+    if d >> 24 != 255 {
+        return blend_cov(d, c, m >> 24);
+    }
+    if m & 0x00ff_ffff == 0x00ff_ffff {
+        return blend(d, c);
+    }
+    let s = blend(d, c);
+    let ch = |v: u32, sh: u32| (v >> sh) & 255;
+    let mix = |sh: u32| {
+        let a = ch(m, sh);
+        let x = ch(s, sh) * a + ch(d, sh) * (255 - a);
+        ((x + (x >> 8) + 0x80) >> 8) << sh
+    };
+    0xff00_0000 | mix(16) | mix(8) | mix(0)
+}
+
+/// sRGB to linear light and back, for [`Target::draw_lcd_mask`] with
+/// gamma.
+struct LinearLut {
+    /// sRGB value to linear light, 0..=4095.
+    lin: [u16; 256],
+    /// Linear light (0..=4095) to sRGB value.
+    srgb: [u8; 4096],
+}
+
+impl LinearLut {
+    fn get() -> &'static LinearLut {
+        static LUT: std::sync::OnceLock<Box<LinearLut>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let to_lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            let to_srgb = |l: f32| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            let mut lut = Box::new(LinearLut { lin: [0; 256], srgb: [0; 4096] });
+            for (i, v) in lut.lin.iter_mut().enumerate() {
+                *v = (to_lin(i as f32 / 255.0) * 4095.0).round() as u16;
+            }
+            for (i, v) in lut.srgb.iter_mut().enumerate() {
+                *v = (to_srgb(i as f32 / 4095.0) * 255.0).round() as u8;
+            }
+            lut
+        })
+    }
+
+    /// `color` over the opaque pixel `d` with subpixel coverage `m`, each
+    /// channel mixed in linear light.
+    fn blend(&self, d: u32, color: Color, m: u32) -> u32 {
+        let a = color.a as i32;
+        let mix = |sh: u32, fg: u8| {
+            let cov = ((m >> sh) & 255) as i32 * a / 255;
+            let dl = self.lin[((d >> sh) & 255) as usize] as i32;
+            let l = dl + (self.lin[fg as usize] as i32 - dl) * cov / 255;
+            (self.srgb[l as usize] as u32) << sh
+        };
+        0xff00_0000 | mix(16, color.r) | mix(8, color.g) | mix(0, color.b)
+    }
+}
+
 /// Rasterize closed polylines (already in mask space) into a `w`×`h` 8-bit
 /// coverage mask, nonzero rule. Used for glyphs and cursor images.
 pub fn rasterize_mask(polys: &[Vec<Point>], w: usize, h: usize, acc: &mut Vec<f32>) -> Vec<u8> {
@@ -658,6 +748,39 @@ pub fn fade(t: &mut Target, alpha: u32) {
 mod tests {
     use super::*;
     use crate::render::path::Path;
+
+    #[test]
+    fn subpixel_text_blends_per_channel_on_opaque_pixels() {
+        let (white, black) = (0xffff_ffffu32, 0xff00_0000u32);
+        // Red subpixel covered: red goes dark, green and blue stay.
+        assert_eq!(lcd_blend(white, black, 0x55ff_0000), 0xff00_ffff);
+        // Half coverage rounds as Qt's qt_div_255.
+        assert_eq!(lcd_blend(white, black, 0x8080_8080), 0xff7f_7f7f);
+        // Full coverage is plain source-over.
+        let half_red = Color::rgba(255, 0, 0, 128).premul();
+        assert_eq!(lcd_blend(white, half_red, 0xffff_ffff), blend(white, half_red));
+    }
+
+    #[test]
+    fn gamma_blends_subpixel_text_in_linear_light() {
+        let lut = LinearLut::get();
+        let (bg, fg) = (0xff00_0000u32, Color::WHITE);
+        // Half coverage of white on black is mid-grey in light (188), not
+        // in sRGB values (128).
+        let px = lut.blend(bg, fg, 0x8080_8080);
+        assert!((187..=189).contains(&(px & 255)), "{px:x}");
+        assert_eq!(lut.blend(bg, fg, 0xffff_ffff), 0xffff_ffff);
+        assert_eq!(lut.blend(0xff12_3456, fg, 0), 0xff12_3456);
+    }
+
+    #[test]
+    fn subpixel_text_is_grey_on_translucent_pixels() {
+        let white = Color::WHITE.premul();
+        // The grey coverage (top byte) applies, not the channels.
+        assert_eq!(lcd_blend(0, white, 0x80ff_0000), blend_cov(0, white, 0x80));
+        let px = lcd_blend(0x4000_0000, white, 0x80ff_0000);
+        assert!((px >> 16) & 255 == px & 255);
+    }
 
     fn target(buf: &mut Vec<u32>, w: i32, h: i32) -> Target<'_> {
         buf.resize((w * h) as usize, 0);

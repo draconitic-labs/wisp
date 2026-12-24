@@ -11,7 +11,7 @@ pub mod raster;
 use crate::color::Color;
 use crate::geom::{IRect, Point, Radii, Rect};
 use crate::image::Image;
-use crate::text::{FaceId, Fonts, GlyphCache, SUBPIXEL_STEPS, TextLayout};
+use crate::text::{FaceId, Fonts, GlyphCache, TextLayout, subpixel_position};
 use path::{LineCap, Path};
 use raster::{Paint, Scratch, Target};
 use std::collections::HashMap;
@@ -493,15 +493,19 @@ impl Renderer {
             DrawCmd::Border { rect, radii, width, paint } => t.stroke_rrect(*rect, *radii, *width, paint, s),
             DrawCmd::Shadow { rect, hole, radius, sigma, color } => t.shadow_rrect(*rect, *hole, *radius, *sigma, *color),
             DrawCmd::Glyphs { glyphs, px, color, bold } => {
+                // Hinted glyphs are drawn at whole-pixel sizes (scaled
+                // layouts can ask for fractions).
+                let px = fonts.text_size(*px);
                 for g in glyphs {
-                    let xi = g.x.floor();
-                    let sub = ((g.x - xi) * SUBPIXEL_STEPS) as u8 % SUBPIXEL_STEPS as u8;
-                    let img = self.glyphs.get(fonts, g.face, g.id, *px, sub, *bold, *color);
-                    let (x, y) = (xi as i32 + img.left, g.y + img.top);
+                    let (xi, sub) = subpixel_position(g.x);
+                    let img = self.glyphs.get(fonts, g.face, g.id, px, sub, *bold, *color);
+                    let (x, y) = (xi + img.left, g.y + img.top);
                     if !img.color.is_empty() {
                         // Colour glyphs fade with the text colour's alpha.
                         let r = Rect::new(x as f32, y as f32, img.w as f32, img.h as f32);
                         t.draw_image(&img.color, img.w, img.h, r, Radii::ZERO, color.a as f32 / 255.0, s);
+                    } else if !img.lcd.is_empty() {
+                        t.draw_lcd_mask(&img.lcd, img.w, img.h, x, y, *color, fonts.render().gamma);
                     } else if img.w > 0 {
                         t.draw_mask(&img.mask, img.w, img.h, x, y, *color);
                     }

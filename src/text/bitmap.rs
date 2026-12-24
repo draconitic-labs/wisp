@@ -132,7 +132,7 @@ pub(crate) fn render(data: &[u8], b: Bitmaps, g: u16, px: f32, glyphs: u16) -> O
     let w = ((sw as f32 * k).round() as usize).clamp(1, 2048);
     let h = ((sh as f32 * k).round() as usize).clamp(1, 2048);
     let color = resample(img.pixels(), sw, sh, w, h);
-    Some(GlyphImage { mask: Vec::new(), color, w: w as i32, h: h as i32, left: (f.left * k).round() as i32, top: (-f.top * k).round() as i32 })
+    Some(GlyphImage { mask: Vec::new(), lcd: Vec::new(), color, w: w as i32, h: h as i32, left: (f.left * k).round() as i32, top: (-f.top * k).round() as i32 })
 }
 
 /// Source pixels and weights for each output pixel along one axis: the

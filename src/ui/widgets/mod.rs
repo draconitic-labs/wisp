@@ -52,6 +52,9 @@ pub trait ElementExt<M>: Sized {
     fn access_label(self, name: impl Into<String>) -> Element<M> {
         self.el().access_label(name)
     }
+    fn tooltip(self, tip: impl Into<crate::ui::Tooltip>) -> Element<M> {
+        self.el().tooltip(tip)
+    }
 }
 
 impl<M, W: Widget<M> + 'static> ElementExt<M> for W {

@@ -32,7 +32,7 @@ pub mod prelude {
     pub use crate::platform::{Anchor, KeyboardMode, Layer, LayerOptions, OutputInfo, SurfaceRole, WindowOptions};
     pub use crate::text::{TextAlign, Weight};
     pub use crate::ui::widgets::*;
-    pub use crate::ui::{Element, Length, Theme};
+    pub use crate::ui::{Element, Length, Theme, Tooltip, TooltipInfo};
     pub use crate::{children, col, row, stack};
 }
 

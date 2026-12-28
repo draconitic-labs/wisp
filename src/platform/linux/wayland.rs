@@ -1834,7 +1834,14 @@ impl Backend for Wayland {
         // everything that changed since it was last shown.
         for s in w.slots.iter_mut() {
             match (&mut s.stale, damage) {
-                (Some(v), Some(d)) => v.extend_from_slice(d),
+                (Some(v), Some(d)) => {
+                    v.extend_from_slice(d);
+                    // A spare buffer can wait for hours while two others take
+                    // turns; what it missed must not add up without end.
+                    if v.len() > 32 {
+                        *v = merge_rects(std::mem::take(v), 8);
+                    }
+                }
                 (st @ Some(_), None) => *st = None,
                 (None, _) => {}
             }
@@ -2287,6 +2294,52 @@ mod tests {
         f.events();
         let w = &f.wl.wins[&h];
         assert_eq!((w.slots.len(), Some(w.slots[0].buffer)), (1, w.shown));
+    }
+
+    #[test]
+    fn a_spare_buffer_that_waited_for_hours_catches_up_at_once() {
+        let mut f = Fake::start(false);
+        let layer = LayerOptions::new(Layer::Top, Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        let h = f.wl.create_window(&WindowOptions::new("panel").size(0.0, 46.0).layer(layer).output("DP-3")).unwrap();
+        f.events();
+        let fill = |f: &mut Fake, damage: Option<&[IRect]>, color: u32| {
+            f.wl.wins.get_mut(&h).unwrap().frame_pending = false;
+            f.wl.present(h, damage, &mut |t, rects| {
+                for r in rects {
+                    for y in r.y..r.y + r.h {
+                        for x in r.x..r.x + r.w {
+                            t.data[y as usize * t.stride + x as usize] = color;
+                        }
+                    }
+                }
+            });
+        };
+        // A burst makes three buffers; then a clock, a graph and a cat, each
+        // in its own place, keep the first two busy by turns.
+        for (i, d) in [None, Some([IRect::new(0, 0, 9, 9)]), Some([IRect::new(9, 0, 9, 9)])].iter().enumerate() {
+            fill(&mut f, d.as_ref().map(|d| &d[..]), i as u32);
+        }
+        let place = |i: usize| IRect::new([1700, 1200, 300][i % 3] + (i / 3 % 40) as i32 * 2, 10 + (i % 7) as i32, 1, 20);
+        let mut most = 0;
+        for i in 0..40_000 {
+            let w = f.wl.wins.get_mut(&h).unwrap();
+            assert_eq!(w.slots.len(), 3);
+            (w.slots[0].busy, w.slots[1].busy) = (i % 2 == 1, i % 2 == 0);
+            fill(&mut f, Some(&[place(i)]), 7);
+            most = most.max(f.wl.wins[&h].slots[2].stale.as_ref().unwrap().len());
+            if i % 500 == 0 {
+                f.wl.conn.flush().unwrap();
+                f.events();
+            }
+        }
+        assert!(most <= 40, "the third buffer's list grew to {most} pieces");
+        let w = f.wl.wins.get_mut(&h).unwrap();
+        (w.slots[0].busy, w.slots[1].busy, w.slots[2].busy) = (true, true, false);
+        let t = Instant::now();
+        fill(&mut f, Some(&[IRect::new(20, 0, 4, 4)]), 7);
+        assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+        let px = f.wl.wins.get_mut(&h).unwrap().slots[2].map.pixels_mut();
+        assert!((0..120).all(|i| { let r = place(i); px[(r.y * 1920 + r.x) as usize] == 7 }), "it shows what it missed");
     }
 
     #[test]

@@ -795,6 +795,10 @@ pub fn run_until_quit_with<A: App>(app: A, backend: &mut dyn Backend) -> std::io
     run_loop(app, None, backend)
 }
 
+/// A turn of the event loop this long is reported on stderr: the app looked
+/// frozen, and its display server may have given up on it.
+const SLOW_TURN: Duration = Duration::from_millis(300);
+
 /// The event loop. With a first window it ends when the last window closes;
 /// without one, only on [`Ctx::quit`].
 fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
@@ -806,6 +810,8 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
     let mut core = Core::new(app, fonts, backend.waker());
     core.init(first, backend)?;
     let mut events = Vec::new();
+    let mut woke = Instant::now();
+    let mut stepped = woke;
     loop {
         core.process_commands(backend);
         if core.quit || (core.wins.is_empty() && !until_quit) {
@@ -821,9 +827,16 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
             core.update_windows(backend);
         }
         let timeout = core.next_deadline().map(|d| d.saturating_duration_since(Instant::now()));
+        let busy = woke.elapsed();
+        if busy >= SLOW_TURN {
+            let step = stepped - woke;
+            eprintln!("wisp: not responding for {} ms ({} ms in events and messages, {} ms in drawing)", busy.as_millis(), step.as_millis(), (busy - step).as_millis());
+        }
         backend.wait(timeout, &mut events)?;
+        woke = Instant::now();
         let batch = std::mem::take(&mut events);
         core.step(backend, batch);
+        stepped = Instant::now();
     }
 }
 

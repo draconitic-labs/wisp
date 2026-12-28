@@ -1900,7 +1900,12 @@ impl Backend for Wayland {
 
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
         self.rest();
-        self.conn.flush()?;
+        if let Err(e) = self.conn.flush() {
+            // A compositor that hangs up over a protocol error said why first.
+            let _ = self.conn.read();
+            self.dispatch()?;
+            return Err(e);
+        }
         // Poll even with events waiting, without sleeping, so that add-ons'
         // loop sources (crate::ext) are served on every turn.
         {
@@ -2176,6 +2181,19 @@ mod tests {
                 let _ = s.join();
             }
         }
+    }
+
+    #[test]
+    fn a_protocol_error_is_told_even_when_the_next_request_finds_the_line_cut() {
+        let mut f = Fake::start(false);
+        let text = b"bad move\0\0\0\0";
+        let words = text.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap()));
+        f.todo.send(Do::Event("wl_display", 0, [1, 2, 9].into_iter().chain(words).collect())).unwrap();
+        f.todo.send(Do::Quit).unwrap();
+        f.server.take().unwrap().join().unwrap();
+        f.wl.conn.send(1, 0, &[Arg::U(4000)]);
+        let e = f.wl.wait(Some(Duration::ZERO), &mut Vec::new()).unwrap_err();
+        assert!(e.to_string().contains("bad move"), "{e}");
     }
 
     #[test]

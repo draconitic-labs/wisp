@@ -245,6 +245,19 @@ impl Family {
     }
 }
 
+impl Font {
+    /// The font in a file: face `index` of a `.ttc` collection, else 0. On
+    /// Linux a system font is mapped rather than read, so every process
+    /// that uses it shares one copy.
+    pub fn open(path: &FsPath, index: u32) -> Result<Font, Box<dyn std::error::Error>> {
+        #[cfg(target_os = "linux")]
+        if let Some(bytes) = crate::platform::linux::sys::map_system_file(path) {
+            return Ok(Font::from_bytes(bytes, index)?);
+        }
+        Ok(Font::from_bytes(std::fs::read(path)?, index)?)
+    }
+}
+
 /// The font database: loaded faces, families and the fallback chain.
 pub struct Fonts {
     faces: Vec<Font>,
@@ -492,8 +505,7 @@ impl Fonts {
         if let Some(&id) = self.loaded.get(path) {
             return Ok(id);
         }
-        let bytes = std::fs::read(path)?;
-        let id = self.add_face(Font::from_bytes(bytes, 0)?);
+        let id = self.add_face(Font::open(path, 0)?);
         self.loaded.insert(path.to_path_buf(), id);
         Ok(id)
     }

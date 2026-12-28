@@ -219,7 +219,7 @@ enum Obj {
     SessionLock,
     Decoration(Handle),
     FracScale(Handle),
-    Buffer(Handle, usize),
+    Buffer(Handle),
     DataDevice,
     DataSource,
     DataOffer,
@@ -282,7 +282,7 @@ struct TiPending {
 }
 
 struct Slot {
-    _file: File,
+    file: File,
     map: Mmap,
     buffer: u32,
     w: i32,
@@ -323,6 +323,10 @@ struct Win {
     frame_pending: bool,
     /// When the last buffer was committed ([`PACE`]).
     last_present: Option<Instant>,
+    /// The buffer presented last.
+    shown: Option<u32>,
+    /// It has stopped changing, and holds no memory it can do without.
+    at_rest: bool,
     slots: Vec<Slot>,
     cursor: Cursor,
 }
@@ -435,7 +439,15 @@ const WHEEL_STEP: f32 = 48.0;
 /// later than this after the last one gets no callback; the one after it
 /// then waits for none, which for presents this far apart moves none.
 const PACE: Duration = Duration::from_millis(50);
+/// How long a window that stops changing keeps more memory than the
+/// buffer it shows needs.
+const SPARE_KEPT: Duration = Duration::from_secs(2);
 const ARGB8888: u32 = 0;
+
+/// `rects` merged into a few, inside `full`.
+fn clipped(rects: Vec<IRect>, full: &IRect) -> Vec<IRect> {
+    merge_rects(rects, 8).into_iter().map(|r| r.intersect(full)).filter(|r| !r.is_empty()).collect()
+}
 
 fn cursor_shape(c: Cursor) -> u32 {
     match c {
@@ -853,11 +865,9 @@ impl Wayland {
                     w.csd = mode == 1;
                 }
             }
-            (Obj::Buffer(h, i), 0) => {
-                if let Some(s) = self.wins.get_mut(&h).and_then(|w| w.slots.get_mut(i)) {
-                    if s.buffer == id {
-                        s.busy = false;
-                    }
+            (Obj::Buffer(h), 0) => {
+                if let Some(s) = self.wins.get_mut(&h).and_then(|w| w.slots.iter_mut().find(|s| s.buffer == id)) {
+                    s.busy = false;
                 }
             }
             (Obj::Pointer, _) => self.pointer_event(op, &mut r),
@@ -1398,14 +1408,14 @@ impl Wayland {
             return None;
         }
         let i = reuse.unwrap_or(w.slots.len());
-        let (file, map, buffer) = match self.shm_buffer(bw, bh, Obj::Buffer(h, i)) {
+        let (file, map, buffer) = match self.shm_buffer(bw, bh, Obj::Buffer(h)) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("wisp: cannot allocate a {bw}x{bh} buffer: {e}");
                 return None;
             }
         };
-        let slot = Slot { _file: file, map, buffer, w: bw, h: bh, busy: false, stale: None };
+        let slot = Slot { file, map, buffer, w: bw, h: bh, busy: false, stale: None };
         let old = {
             let w = self.wins.get_mut(&h)?;
             if i < w.slots.len() { Some(std::mem::replace(&mut w.slots[i], slot).buffer) } else {
@@ -1417,6 +1427,34 @@ impl Wayland {
             self.destroy(b, 0);
         }
         Some(i)
+    }
+
+    /// Lets go of what windows that have stopped changing hold beyond the
+    /// buffer they show: the spare ones, which only save copying it when
+    /// the next change comes, and the memory of its transparent parts.
+    /// Runs when the loop wakes for something else, never on a timer.
+    fn rest(&mut self) {
+        let mut spare = Vec::new();
+        for w in self.wins.values_mut() {
+            if w.at_rest || w.last_present.is_none_or(|t| t.elapsed() <= SPARE_KEPT) {
+                continue;
+            }
+            let shown = w.shown;
+            w.slots.retain(|s| {
+                let keep = s.busy || Some(s.buffer) == shown;
+                if !keep {
+                    spare.push(s.buffer);
+                }
+                keep
+            });
+            if let [s] = &mut w.slots[..] {
+                sys::free_zero_pages(&s.file, &mut s.map);
+                w.at_rest = true;
+            }
+        }
+        for b in spare {
+            self.destroy(b, 0);
+        }
     }
 
     /// Bring buffer scale, viewport and opaque region in line with the size.
@@ -1648,6 +1686,8 @@ impl Backend for Wayland {
                 opaque_sent: (0, 0),
                 frame_pending: false,
                 last_present: None,
+                shown: None,
+                at_rest: false,
                 slots: Vec::new(),
                 cursor: Cursor::Default,
             },
@@ -1775,6 +1815,21 @@ impl Backend for Wayland {
         self.sync_surface_state(h);
         let (_, cver) = self.compositor();
         let Some(w) = self.wins.get_mut(&h) else { return };
+        let full = IRect::new(0, 0, bw, bh);
+        let shown = w.slots.iter().position(|s| Some(s.buffer) == w.shown && s.w == bw && s.h == bh);
+        // What changes on screen: this frame's damage over what is shown.
+        let changed = match (damage, shown) {
+            (Some(d), Some(_)) => clipped(d.to_vec(), &full),
+            _ => vec![full],
+        };
+        // A new buffer starts as a copy of the one shown, which is cheaper
+        // than drawing the whole window again.
+        if let (Some(_), Some(j), None) = (damage, shown, &w.slots[i].stale) {
+            let (a, b) = w.slots.split_at_mut(i.max(j));
+            let (to, from) = if i < j { (&mut a[i], &mut b[0]) } else { (&mut b[0], &mut a[j]) };
+            sys::copy_shared((&from.file, &mut from.map), &mut to.map);
+            to.stale.clone_from(&from.stale);
+        }
         // Every buffer accumulates the damage; the one drawn now repaints
         // everything that changed since it was last shown.
         for s in w.slots.iter_mut() {
@@ -1784,11 +1839,10 @@ impl Backend for Wayland {
                 (None, _) => {}
             }
         }
-        let full = IRect::new(0, 0, bw, bh);
         let slot = &mut w.slots[i];
         let rects: Vec<IRect> = match slot.stale.take() {
             None => vec![full],
-            Some(v) => merge_rects(v, 8).into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect(),
+            Some(v) => clipped(v, &full),
         };
         slot.stale = Some(Vec::new());
         if rects.is_empty() {
@@ -1801,6 +1855,7 @@ impl Backend for Wayland {
             draw(&mut t, &rects);
         }
         slot.busy = true;
+        w.shown = Some(slot.buffer);
         let (surface, buffer, scale) = (w.surface, slot.buffer, w.applied_scale);
         // A frame callback paces presents that come in a burst (input, an
         // animation) to the display. A present long after the last one (a
@@ -1811,9 +1866,10 @@ impl Backend for Wayland {
         let now = Instant::now();
         let burst = w.last_present.is_some_and(|t| now - t < PACE);
         w.last_present = Some(now);
+        w.at_rest = false;
         w.frame_pending = burst;
         self.conn.send(surface, 1, &[Arg::U(buffer), Arg::I(0), Arg::I(0)]);
-        for r in &rects {
+        for r in &changed {
             if cver >= 4 {
                 self.conn.send(surface, 9, &[Arg::I(r.x), Arg::I(r.y), Arg::I(r.w), Arg::I(r.h)]);
             } else {
@@ -1843,6 +1899,7 @@ impl Backend for Wayland {
     }
 
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> io::Result<()> {
+        self.rest();
         self.conn.flush()?;
         // Poll even with events waiting, without sleeping, so that add-ons'
         // loop sources (crate::ext) are served on every turn.
@@ -2163,6 +2220,55 @@ mod tests {
         f.wl.destroy_window(h);
         f.events();
         assert!(f.requests("zwlr_layer_surface_v1").iter().any(|r| r.0 == 7), "destroyed");
+    }
+
+    #[test]
+    fn spare_buffers_start_as_copies_and_go_when_the_window_rests() {
+        let mut f = Fake::start(false);
+        let layer = LayerOptions::new(Layer::Top, Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        let h = f.wl.create_window(&WindowOptions::new("panel").size(0.0, 46.0).layer(layer).output("DP-3")).unwrap();
+        f.events();
+        let fill = |f: &mut Fake, damage: Option<&[IRect]>, color: u32| {
+            let mut drawn = Vec::new();
+            f.wl.present(h, damage, &mut |t, rects| {
+                drawn = rects.to_vec();
+                for r in rects {
+                    for y in r.y..r.y + r.h {
+                        for x in r.x..r.x + r.w {
+                            t.data[y as usize * t.stride + x as usize] = color;
+                        }
+                    }
+                }
+            });
+            drawn
+        };
+        assert_eq!(fill(&mut f, None, 1), [IRect::new(0, 0, 1920, 46)], "the first frame is whole");
+        // The first buffer is still with the compositor: a second one.
+        let changed = IRect::new(10, 5, 20, 8);
+        assert_eq!(fill(&mut f, Some(&[changed]), 2), [changed], "only the change is drawn");
+        let w = f.wl.wins.get_mut(&h).unwrap();
+        assert_eq!(w.slots.len(), 2);
+        let px = w.slots[1].map.pixels_mut();
+        assert_eq!((px[0], px[5 * 1920 + 10], px[12 * 1920 + 29], px[13 * 1920 + 29]), (1, 2, 2, 1), "the rest is copied");
+        // A buffer drawn again catches up, and tells the compositor only what changes on screen.
+        w.slots[0].busy = false;
+        let next = IRect::new(100, 0, 4, 4);
+        let mut drawn = fill(&mut f, Some(&[next]), 3);
+        drawn.sort_by_key(|r| r.x);
+        assert_eq!(drawn, [changed, next]);
+        f.wl.conn.flush().unwrap();
+        f.events();
+        let damage: Vec<Vec<u32>> = f.requests("wl_surface").iter().filter(|r| r.0 == 9).map(|r| (0..4).map(|i| u(&r.1, i)).collect()).collect();
+        assert_eq!(damage, [vec![0, 0, 1920, 46], vec![10, 5, 20, 8], vec![100, 0, 4, 4]]);
+        // At rest, the free buffer goes; one the compositor holds stays.
+        let w = f.wl.wins.get_mut(&h).unwrap();
+        (w.slots[1].busy, w.last_present) = (true, Instant::now().checked_sub(SPARE_KEPT * 2));
+        f.events();
+        assert_eq!(f.wl.wins[&h].slots.len(), 2);
+        f.wl.wins.get_mut(&h).unwrap().slots[1].busy = false;
+        f.events();
+        let w = &f.wl.wins[&h];
+        assert_eq!((w.slots.len(), Some(w.slots[0].buffer)), (1, w.shown));
     }
 
     #[test]

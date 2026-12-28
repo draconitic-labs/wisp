@@ -1234,12 +1234,14 @@ impl Backend for Mac {
         }
     }
 
-    fn access_active(&self) -> bool {
-        access::active()
+    fn access_session(&self) -> u32 {
+        access::active().into()
     }
 
-    fn update_access(&mut self, w: Handle, tree: AccessTree) {
-        access::update(w as usize as Id, tree);
+    fn update_access(&mut self, trees: Vec<(Handle, AccessTree)>) {
+        for (w, tree) in trees {
+            access::update(w as usize as Id, tree);
+        }
     }
 
     fn drag_status(&mut self, w: Handle, accept: bool) {

@@ -10,6 +10,11 @@
 //! technology (press, focus, set a value, move the caret) go back to the UI
 //! thread as [`AccessAction`]s.
 //!
+//! Most sessions have the bus and no assistive technology on it, so the
+//! trees are asked for only while a client has registered for events with
+//! the registry (as GTK does) or has called the app in the last half
+//! minute. The first call after that waits for the UI thread's trees.
+//!
 //! Signatures follow at-spi2-core 2.60 as GTK serves them; role and state
 //! numbers are libatspi's. `NO_AT_BRIDGE=1` turns the bridge off, as it
 //! does for GTK and Qt.
@@ -23,9 +28,9 @@ use crate::ui::access::{Access, AccessAction, AccessTree, Role, TextState, TextU
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 const NULL: &str = "/org/a11y/atspi/null";
@@ -34,6 +39,10 @@ const NULL: &str = "/org/a11y/atspi/null";
 /// that changes role at the same place in the tree is a new object.
 const PREFIX: &str = "/org/a11y/atspi/accessible/w";
 const CACHE: &str = "/org/a11y/atspi/cache";
+
+const REGISTRY: &str = "org.a11y.atspi.Registry";
+/// How long after a client's last call the trees are kept up to date.
+const CALLED: Duration = Duration::from_secs(30);
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const APPLICATION: &str = "org.a11y.atspi.Application";
@@ -81,7 +90,8 @@ type Act = (Handle, WidgetId, AccessAction);
 pub struct Bridge {
     shared: Arc<Mutex<Shared>>,
     wake: File,
-    connected: Arc<AtomicBool>,
+    /// [`Backend::access_session`](crate::platform::Backend::access_session).
+    session: Arc<AtomicU32>,
 }
 
 #[derive(Default)]
@@ -97,44 +107,46 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 impl Bridge {
     /// Start the bridge thread (unless `NO_AT_BRIDGE=1`). It connects in
-    /// the background and calls `waker` once it is ready and whenever an
-    /// action arrives. Without an accessibility bus it ends quietly.
+    /// the background and calls `waker` when it wants the windows' trees
+    /// and when an action arrives. Without an accessibility bus it ends
+    /// quietly.
     pub fn start(waker: Waker) -> Option<Bridge> {
         if std::env::var_os("NO_AT_BRIDGE").is_some_and(|v| v == "1") {
             return None;
         }
         let (r, w) = sys::pipe().ok()?;
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let connected = Arc::new(AtomicBool::new(false));
-        let (s, c) = (shared.clone(), connected.clone());
+        let session = Arc::new(AtomicU32::new(0));
+        let mut link = Link { shared: shared.clone(), wake: File::from(r), session: session.clone(), waker, sessions: 0 };
         std::thread::Builder::new()
             .name("wisp-atspi".into())
             .spawn(move || {
-                if let Err(e) = run(&s, File::from(r), &c, &waker) {
-                    if c.load(Ordering::Relaxed) {
+                if let Ok((bus, st)) = register() {
+                    if let Err(e) = run(bus, st, &mut link) {
                         eprintln!("wisp: accessibility bridge stopped: {e}");
                     }
                 }
-                c.store(false, Ordering::Relaxed);
+                link.session.store(0, Ordering::Relaxed);
             })
             .ok()?;
-        Some(Bridge { shared, wake: File::from(w), connected })
+        Some(Bridge { shared, wake: File::from(w), session })
     }
 
-    /// Registered with the accessibility bus.
-    pub fn active(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+    pub fn session(&self) -> u32 {
+        self.session.load(Ordering::Relaxed)
     }
 
-    /// What assistive technology should now see of window `w` (`None` once
-    /// it is closed).
-    pub fn update(&self, w: Handle, tree: Option<AccessTree>) {
-        if !self.active() {
+    /// What assistive technology should now see of some windows (`None`
+    /// once one is closed).
+    pub fn update(&self, trees: impl IntoIterator<Item = (Handle, Option<AccessTree>)>) {
+        if self.session() == 0 {
             return;
         }
         let mut s = lock(&self.shared);
-        s.updates.retain(|u| u.0 != w);
-        s.updates.push((w, tree));
+        for (w, tree) in trees {
+            s.updates.retain(|u| u.0 != w);
+            s.updates.push((w, tree));
+        }
         drop(s);
         let _ = (&self.wake).write(&[1]);
     }
@@ -145,8 +157,68 @@ impl Bridge {
     }
 }
 
-/// The bridge thread: register, then serve calls and send events.
-fn run(shared: &Mutex<Shared>, mut wake: File, connected: &AtomicBool, waker: &Waker) -> io::Result<()> {
+/// The bridge thread's side.
+struct Link {
+    shared: Arc<Mutex<Shared>>,
+    wake: File,
+    session: Arc<AtomicU32>,
+    waker: Waker,
+    /// Sessions so far.
+    sessions: u32,
+}
+
+impl Link {
+    /// Asks the UI thread for every window's tree, now and as they change.
+    fn begin(&mut self, st: &mut State) -> io::Result<()> {
+        st.wins.clear();
+        // Whatever the last session's end left unread.
+        if self.trees_wait(0)? {
+            let _ = self.wake.read(&mut [0u8; 256])?;
+        }
+        lock(&self.shared).updates.clear();
+        self.sessions += 1;
+        self.session.store(self.sessions, Ordering::Relaxed);
+        (self.waker)();
+        Ok(())
+    }
+
+    /// Waits up to `ms` for the UI thread to send trees.
+    fn trees_wait(&self, ms: i32) -> io::Result<bool> {
+        Ok(sys::poll_fds(&mut [PollFd { fd: self.wake.as_raw_fd(), events: POLLIN, revents: 0 }], ms)? > 0)
+    }
+
+    fn end(&mut self, st: &mut State) {
+        self.session.store(0, Ordering::Relaxed);
+        st.wins.clear();
+    }
+
+    /// Takes the trees the UI thread sent (after `wake` became readable)
+    /// and sends the events they make.
+    fn receive(&mut self, st: &mut State, bus: &mut Connection) -> io::Result<()> {
+        let mut buf = [0u8; 256];
+        let _ = self.wake.read(&mut buf)?;
+        let updates = std::mem::take(&mut lock(&self.shared).updates);
+        for (h, tree) in updates {
+            for m in st.apply(h, tree) {
+                bus.send(&m)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a client has registered for events. If the registry does not
+/// say, assume so.
+fn listeners(bus: &mut Connection) -> bool {
+    let m = Message::call(REGISTRY, "/org/a11y/atspi/registry", REGISTRY, "GetRegisteredEvents", vec![]);
+    match bus.call(m, Duration::from_secs(5)) {
+        Ok(r) => r.body.first().is_none_or(|v| !v.items().is_empty()),
+        Err(_) => true,
+    }
+}
+
+/// Connects to the accessibility bus and registers the app.
+fn register() -> io::Result<(Connection, State)> {
     let address = {
         let mut session = Connection::session()?;
         let r = session.call(Message::call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", vec![]), Duration::from_secs(10))?;
@@ -154,36 +226,70 @@ fn run(shared: &Mutex<Shared>, mut wake: File, connected: &AtomicBool, waker: &W
     };
     let mut bus = Connection::open(&address)?;
     let mut st = State::new(bus.unique_name.clone());
-    let r = bus.call(Message::call("org.a11y.atspi.Registry", ROOT, "org.a11y.atspi.Socket", "Embed", vec![st.reference(ROOT)]), Duration::from_secs(5))?;
+    let r = bus.call(Message::call(REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed", vec![st.reference(ROOT)]), Duration::from_secs(5))?;
+    st.registry = r.sender.unwrap_or_default();
     if let Some(desktop) = r.body.into_iter().next() {
         st.desktop = desktop;
     }
-    connected.store(true, Ordering::Relaxed);
-    waker();
+    for member in ["EventListenerRegistered", "EventListenerDeregistered"] {
+        bus.add_match(&format!("type='signal',interface='{REGISTRY}',member='{member}'"))?;
+    }
+    Ok((bus, st))
+}
+
+/// The bridge thread, registered: serve calls and send events.
+fn run(mut bus: Connection, mut st: State, link: &mut Link) -> io::Result<()> {
+    let mut listening = listeners(&mut bus);
+    let mut called: Option<Instant> = None;
+    let mut on = false;
     // Calls that arrived while registering (the registry sets our id).
     let mut incoming = bus.read_available()?;
     loop {
+        let mut changed = false;
         for m in incoming.drain(..) {
+            changed |= m.kind == Kind::Signal && m.interface.as_deref() == Some(REGISTRY);
+            if st.is_client_call(&m) {
+                called = Some(Instant::now());
+                if !on {
+                    on = true;
+                    link.begin(&mut st)?;
+                    if link.trees_wait(1000)? {
+                        link.receive(&mut st, &mut bus)?;
+                    }
+                }
+            }
             let (reply, act) = st.handle(&m);
             if let Some(r) = reply {
                 bus.send(&r)?;
             }
             if let Some(a) = act {
-                lock(shared).actions.push(a);
-                waker();
+                lock(&link.shared).actions.push(a);
+                (link.waker)();
             }
         }
-        let mut p = [PollFd { fd: bus.fd(), events: POLLIN, revents: 0 }, PollFd { fd: wake.as_raw_fd(), events: POLLIN, revents: 0 }];
-        sys::poll_fds(&mut p, -1)?;
-        if p[1].revents != 0 {
-            let mut buf = [0u8; 256];
-            let _ = wake.read(&mut buf)?;
-            let updates = std::mem::take(&mut lock(shared).updates);
-            for (h, tree) in updates {
-                for m in st.apply(h, tree) {
-                    bus.send(&m)?;
-                }
+        if changed {
+            listening = listeners(&mut bus);
+        }
+        let left = called.and_then(|t| CALLED.checked_sub(t.elapsed()));
+        let want = listening || left.is_some();
+        if want != on {
+            on = want;
+            if on {
+                link.begin(&mut st)?;
+            } else {
+                link.end(&mut st);
             }
+        }
+        // `listeners` may have held back messages for us.
+        incoming = if changed { bus.read_available()? } else { Vec::new() };
+        if !incoming.is_empty() {
+            continue;
+        }
+        let timeout = left.filter(|_| !listening).map_or(-1, sys::timeout_ms);
+        let mut p = [PollFd { fd: bus.fd(), events: POLLIN, revents: 0 }, PollFd { fd: link.wake.as_raw_fd(), events: POLLIN, revents: 0 }];
+        sys::poll_fds(&mut p, timeout)?;
+        if p[1].revents != 0 {
+            link.receive(&mut st, &mut bus)?;
         }
         if p[0].revents != 0 {
             incoming = bus.read_available()?;
@@ -204,6 +310,8 @@ enum Obj {
 
 struct State {
     me: String,
+    /// The registry's unique name.
+    registry: String,
     /// The registry's desktop object, our parent.
     desktop: Value,
     app: String,
@@ -216,7 +324,7 @@ impl State {
     fn new(me: String) -> State {
         let app = std::env::args_os().next().and_then(|a| std::path::Path::new(&a).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "wisp".into());
         let desktop = Value::Struct(vec![Value::str("org.a11y.atspi.Registry"), Value::Path(ROOT.into())]);
-        State { me, desktop, app, id: 0, wins: Vec::new() }
+        State { me, registry: String::new(), desktop, app, id: 0, wins: Vec::new() }
     }
 
     fn reference(&self, path: &str) -> Value {
@@ -420,6 +528,12 @@ impl State {
             }
             _ => return None,
         })
+    }
+
+    /// Whether `m` is assistive technology asking about the app: not the
+    /// registry's own calls, nor the pings it and the bus send.
+    fn is_client_call(&self, m: &Message) -> bool {
+        m.kind == Kind::Call && m.interface.as_deref() != Some("org.freedesktop.DBus.Peer") && m.sender.as_deref() != Some(&self.registry)
     }
 
     /// Answer a call: the reply (or error), and an action for the UI thread.

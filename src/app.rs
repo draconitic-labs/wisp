@@ -228,8 +228,8 @@ pub(crate) struct Core<A: App> {
     quit: bool,
     app_timers: Vec<(Instant, A::Message)>,
     widget_timers: HashMap<TimerKey, Instant>,
-    /// Assistive technology was connected at the last update.
-    access_on: bool,
+    /// The accessibility session the windows were last described to.
+    access_session: u32,
 }
 
 impl<A: App> Core<A> {
@@ -247,7 +247,7 @@ impl<A: App> Core<A> {
             quit: false,
             app_timers: Vec::new(),
             widget_timers: HashMap::new(),
-            access_on: false,
+            access_session: 0,
         }
     }
 
@@ -501,18 +501,22 @@ impl<A: App> Core<A> {
                 backend.request_frame(w.handle);
             }
         }
-        // Assistive technology sees what was just painted; a bridge that
-        // has just connected sees every window. A tree not yet laid out has
-        // no widget ids; it is sent once it is painted.
-        let on = backend.access_active();
-        let fresh = on && !self.access_on;
-        self.access_on = on;
-        if on {
+        // Assistive technology sees what was just painted; one that has just
+        // begun to listen sees every window. A tree not yet laid out has no
+        // widget ids; it is sent once it is painted.
+        let session = backend.access_session();
+        let fresh = session != self.access_session;
+        self.access_session = session;
+        if session != 0 {
+            let mut trees = Vec::new();
             for w in &mut self.wins {
                 if (w.access_stale || fresh) && !w.tree.needs_layout {
-                    backend.update_access(w.handle, w.tree.access_tree(&w.title));
+                    trees.push((w.handle, w.tree.access_tree(&w.title)));
                     w.access_stale = false;
                 }
+            }
+            if fresh || !trees.is_empty() {
+                backend.update_access(trees);
             }
         }
         // The input method follows the focused text field.

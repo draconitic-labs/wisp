@@ -875,12 +875,14 @@ impl Backend for Windows {
         out
     }
 
-    fn access_active(&self) -> bool {
-        uia::active()
+    fn access_session(&self) -> u32 {
+        uia::active().into()
     }
 
-    fn update_access(&mut self, w: Handle, tree: AccessTree) {
-        uia::update(w as HWND, tree);
+    fn update_access(&mut self, trees: Vec<(Handle, AccessTree)>) {
+        for (w, tree) in trees {
+            uia::update(w as HWND, tree);
+        }
     }
 
     fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {

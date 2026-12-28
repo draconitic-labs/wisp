@@ -39,7 +39,7 @@ impl Backend for Linux {
     }
     fn destroy_window(&mut self, w: Handle) {
         if let Some(b) = &self.bridge {
-            b.update(w, None);
+            b.update([(w, None)]);
         }
         self.display.destroy_window(w);
     }
@@ -80,12 +80,12 @@ impl Backend for Linux {
     fn clipboard_get(&mut self) -> Option<String> {
         self.display.clipboard_get()
     }
-    fn access_active(&self) -> bool {
-        self.bridge.as_ref().is_some_and(|b| b.active())
+    fn access_session(&self) -> u32 {
+        self.bridge.as_ref().map_or(0, |b| b.session())
     }
-    fn update_access(&mut self, w: Handle, tree: AccessTree) {
+    fn update_access(&mut self, trees: Vec<(Handle, AccessTree)>) {
         if let Some(b) = &self.bridge {
-            b.update(w, Some(tree));
+            b.update(trees.into_iter().map(|(w, t)| (w, Some(t))));
         }
     }
     fn set_ime(&mut self, w: Handle, state: Option<ImeState>) {

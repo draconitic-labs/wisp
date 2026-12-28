@@ -8,6 +8,7 @@
 
 pub mod access;
 pub mod theme;
+pub mod tooltip;
 pub mod widgets;
 
 use crate::color::Color;
@@ -21,6 +22,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 pub use theme::Theme;
+pub use tooltip::{Tooltip, TooltipInfo};
 
 /// Stable identity of a widget across rebuilds: derived from its position in
 /// the tree, or from an explicit key.
@@ -95,17 +97,25 @@ pub struct Element<M> {
     pos: Point,
     size: Size,
     access_label: Option<String>,
+    tooltip: Option<Box<Tooltip>>,
 }
 
 impl<M> Element<M> {
     pub fn new(w: impl Widget<M> + 'static) -> Self {
-        Element { widget: Box::new(w), id: 0, key: None, width: Length::Shrink, height: Length::Shrink, pos: Point::ZERO, size: Size::ZERO, access_label: None }
+        Element { widget: Box::new(w), id: 0, key: None, width: Length::Shrink, height: Length::Shrink, pos: Point::ZERO, size: Size::ZERO, access_label: None, tooltip: None }
     }
     /// The name a screen reader announces for this element, in place of the
     /// one it would get from its content: `icon_button(IconKind::Trash)
     /// .access_label("Delete item")`.
     pub fn access_label(mut self, name: impl Into<String>) -> Self {
         self.access_label = Some(name.into());
+        self
+    }
+    /// A tooltip shown when the pointer rests on this element (see
+    /// [`tooltip`]); an empty one shows nothing.
+    pub fn tooltip(mut self, tip: impl Into<Tooltip>) -> Self {
+        let tip = tip.into();
+        self.tooltip = (!tip.is_empty()).then(|| Box::new(tip));
         self
     }
     pub fn width(mut self, l: impl Into<Length>) -> Self {
@@ -567,6 +577,12 @@ pub struct UiTree<M> {
     drag_target: Option<WidgetId>,
     /// The widget whose drag is under way.
     drag_source: Option<WidgetId>,
+    /// Elements' tooltips, from the last layout.
+    tips: HashMap<WidgetId, Tooltip>,
+    tip: tooltip::TipState,
+    /// The tooltip wisp draws itself (the app did not take it), and the
+    /// element it belongs to.
+    overlay: Option<(Element<M>, Rect)>,
 }
 
 impl<M> Default for UiTree<M> {
@@ -591,6 +607,9 @@ impl<M> Default for UiTree<M> {
             requests: Requests::default(),
             drag_target: None,
             drag_source: None,
+            tips: HashMap::new(),
+            tip: tooltip::TipState::default(),
+            overlay: None,
         }
     }
 }
@@ -635,12 +654,20 @@ impl<M> UiTree<M> {
         let mut cx = LayoutCx { fonts, theme, store: &mut self.store, id: root.id, scale: self.scale, seen: &mut seen };
         root.layout_fill(&mut cx, Constraints::tight(self.size));
         root.pos = Point::ZERO;
+        if let Some((el, anchor)) = self.overlay.as_mut() {
+            el.assign_ids(0x5449_5053, 0, &mut seen);
+            let mut cx = LayoutCx { fonts, theme, store: &mut self.store, id: el.id, scale: self.scale, seen: &mut seen };
+            let s = el.layout(&mut cx, Constraints { min: Size::ZERO, max: self.size });
+            el.pos = tooltip::place_in_window(*anchor, s, self.size);
+        }
         let alive: std::collections::HashSet<WidgetId> = seen.into_iter().collect();
         self.store.retain(&alive);
         self.info.clear();
         self.focus_order.clear();
+        self.tips.clear();
         let viewport = Rect::from_origin_size(Point::ZERO, self.size);
-        index_tree(root, Point::ZERO, viewport, None, &mut self.info, &mut self.focus_order);
+        let Some(root) = self.root.as_ref() else { return };
+        index_tree(root, Point::ZERO, viewport, None, &mut self.info, &mut self.focus_order, &mut self.tips);
         if let Some(f) = self.focus {
             if !alive.contains(&f) {
                 self.focus = None;
@@ -656,6 +683,37 @@ impl<M> UiTree<M> {
         // Geometry changed under a still pointer: refresh hover.
         if let Some(p) = self.pointer {
             self.hover = self.hit_path(p);
+        }
+        self.update_tooltip();
+    }
+
+    /// Tooltips wait this long; `None` turns them off.
+    pub fn set_tooltip_delay(&mut self, delay: Option<std::time::Duration>) {
+        self.tip.delay = delay;
+    }
+
+    /// The tooltip to show now (call after layout).
+    pub fn tooltip(&self) -> Option<TooltipInfo> {
+        let id = self.tip.shown()?;
+        Some(TooltipInfo { tooltip: self.tips.get(&id)?.clone(), anchor: self.info.get(&id)?.rect })
+    }
+
+    /// Draw `tip` inside the window (`None`: draw none).
+    pub fn set_tooltip_overlay(&mut self, tip: Option<&TooltipInfo>)
+    where
+        M: 'static,
+    {
+        self.overlay = tip.map(|t| (tooltip::tooltip_box(&t.tooltip), t.anchor));
+        self.needs_layout = true;
+        self.needs_paint = true;
+    }
+
+    /// The pointer moved, the tree changed or a button went down: follow
+    /// the deepest hovered element that has a tooltip.
+    fn update_tooltip(&mut self) {
+        let found = self.hover.iter().rev().copied().find(|id| self.tips.contains_key(id));
+        if let Some((d, generation)) = self.tip.hover(found) {
+            self.requests.timers.push((d, tooltip::TIMER, generation));
         }
     }
 
@@ -683,6 +741,9 @@ impl<M> UiTree<M> {
                 req: &mut self.requests,
             };
             paint_tree(root, &mut cx, Point::ZERO);
+            if let Some((el, _)) = &self.overlay {
+                paint_tree(el, &mut cx, Point::ZERO);
+            }
         }
         self.needs_paint = false;
         if self.prev.items.is_empty() {
@@ -795,10 +856,12 @@ impl<M> UiTree<M> {
                 self.hover.clear();
                 self.needs_paint = true;
             }
+            self.update_tooltip();
             return out;
         }
         self.pointer = Some(pe.pos);
         if let PointerKind::Down(_) = pe.kind {
+            self.tip.press();
             let now = Instant::now();
             let clicks = match self.last_click {
                 Some((t, p, n)) if now.duration_since(t) < Duration::from_millis(450) && (p.x - pe.pos.x).abs() < 4.0 && (p.y - pe.pos.y).abs() < 4.0 => n.saturating_add(1),
@@ -843,6 +906,7 @@ impl<M> UiTree<M> {
         }
         self.apply_focus(focus, env, &mut out);
         self.absorb_requests();
+        self.update_tooltip();
         out
     }
 
@@ -971,6 +1035,10 @@ impl<M> UiTree<M> {
     /// Deliver a widget timer.
     pub fn timer(&mut self, id: WidgetId, token: u64, env: &mut Env) -> Vec<M> {
         let mut out = Vec::new();
+        if id == tooltip::TIMER {
+            self.tip.timer(token);
+            return out;
+        }
         let mut focus = FocusChange::None;
         self.deliver(id, &Event::Timer(token), env, &mut out, &mut focus);
         self.apply_focus(focus, env, &mut out);
@@ -1050,16 +1118,19 @@ impl<M> UiTree<M> {
     }
 }
 
-fn index_tree<M>(el: &Element<M>, origin: Point, clip: Rect, parent: Option<WidgetId>, info: &mut HashMap<WidgetId, NodeInfo>, focus: &mut Vec<WidgetId>) {
+fn index_tree<M>(el: &Element<M>, origin: Point, clip: Rect, parent: Option<WidgetId>, info: &mut HashMap<WidgetId, NodeInfo>, focus: &mut Vec<WidgetId>, tips: &mut HashMap<WidgetId, Tooltip>) {
     let rect = Rect::from_origin_size(origin + el.pos, el.size);
     let visible = rect.intersect(&clip);
     info.insert(el.id, NodeInfo { rect, parent, cursor: el.widget.cursor() });
+    if let Some(t) = &el.tooltip {
+        tips.insert(el.id, (**t).clone());
+    }
     if el.widget.focusable() && !visible.is_empty() {
         focus.push(el.id);
     }
     let child_clip = if el.widget.clips() { clip.intersect(&rect) } else { clip };
     for c in el.widget.children() {
-        index_tree(c, rect.origin(), child_clip, Some(el.id), info, focus);
+        index_tree(c, rect.origin(), child_clip, Some(el.id), info, focus, tips);
     }
 }
 

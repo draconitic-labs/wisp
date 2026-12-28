@@ -205,7 +205,7 @@ pub(crate) fn render(font: &Font, colr: &Colr, g: u16, px: f32, dx: f32, fg: cra
     }
     let px = c.layers.pop()?;
     let color = px.iter().map(|p| to_u32(*p)).collect();
-    Some(GlyphImage { mask: Vec::new(), color, w, h, left, top })
+    Some(GlyphImage { mask: Vec::new(), lcd: Vec::new(), color, w, h, left, top })
 }
 
 fn to_u32(p: Rgba) -> u32 {

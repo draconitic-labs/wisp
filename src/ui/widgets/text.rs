@@ -28,6 +28,7 @@ pub struct Text {
     color: Option<Color>,
     tone: Option<TextTone>,
     wrap: bool,
+    max_lines: Option<usize>,
     laid: TextLayout,
 }
 
@@ -43,6 +44,7 @@ impl Text {
             color: None,
             tone: None,
             wrap: true,
+            max_lines: None,
             laid: TextLayout::default(),
         }
     }
@@ -97,6 +99,20 @@ impl Text {
         self
     }
 
+    /// At most `n` lines at the available width; the last one shown ends
+    /// in "…" when text is left over (Qt's `maximumLineCount` with
+    /// `ElideRight`).
+    pub fn max_lines(mut self, n: usize) -> Self {
+        self.max_lines = Some(n.max(1));
+        self
+    }
+    /// One line, cut with "…" where it would pass the available width.
+    pub fn elide(mut self) -> Self {
+        self.wrap = false;
+        self.max_lines = Some(1);
+        self
+    }
+
     /// Size computed by the last layout.
     pub fn laid_size(&self) -> Size {
         self.laid.size
@@ -105,6 +121,36 @@ impl Text {
     pub(crate) fn style(&self, default_size: f32) -> TextStyle {
         TextStyle { family: self.family, size: self.size.unwrap_or(default_size), weight: self.weight, line_height: self.line_height, align: self.align }
     }
+}
+
+/// `text` cut to `n` lines of at most `width`, the last ending in "…",
+/// or `None` when it already fits. `laid` is its layout at `width` (one
+/// line when it does not wrap).
+fn elided(text: &str, laid: &TextLayout, n: usize, width: f32, mut measure: impl FnMut(&str) -> f32) -> Option<String> {
+    let over_lines = laid.lines.len() > n;
+    let over_width = laid.lines.len() <= 1 && laid.size.w > width + 0.5;
+    if !over_lines && !over_width {
+        return None;
+    }
+    // Lines before the last one shown stay as laid out.
+    let start = if n > 1 { laid.lines.get(n - 1).map_or(0, |l| l.text.start) } else { 0 };
+    let start = start.min(text.len());
+    let (head, rest) = text.split_at(start);
+    let line = rest.split('\n').next().unwrap_or("");
+    // The longest prefix (at a character boundary) that fits with "…".
+    let ends: Vec<usize> = line.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(line.len())).collect();
+    let mut fits = |end: usize| measure(&format!("{}…", line[..end].trim_end())) <= width;
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(ends[mid - 1]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let kept = if lo == 0 { "" } else { line[..ends[lo - 1]].trim_end() };
+    Some(format!("{head}{kept}…"))
 }
 
 pub(crate) fn tone_color(theme: &crate::ui::Theme, tone: TextTone) -> Color {
@@ -127,6 +173,13 @@ impl<M> Widget<M> for Text {
         // Alignment needs a box width; use the tight width when given.
         let box_w = if self.align != TextAlign::Start && bc.min.w > 0.0 { Some(bc.min.w.max(max_w.unwrap_or(0.0))) } else { max_w };
         self.laid = cx.fonts.layout(&self.content, &style, box_w);
+        if let Some(n) = self.max_lines {
+            if bc.max.w.is_finite() {
+                if let Some(cut) = elided(&self.content, &self.laid, n, bc.max.w, |t| cx.fonts.measure(t, &style, None).w) {
+                    self.laid = cx.fonts.layout(&cut, &style, box_w);
+                }
+            }
+        }
         let mut s = self.laid.size;
         if self.align != TextAlign::Start {
             if let Some(w) = box_w {
@@ -142,5 +195,38 @@ impl<M> Widget<M> for Text {
             (None, None) => cx.fg.unwrap_or(cx.theme.text),
         };
         cx.painter.text(&self.laid, Point::ZERO, c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::Fonts;
+
+    #[test]
+    fn elided_text_fits_its_lines_and_ends_in_an_ellipsis() {
+        let mut fonts = Fonts::system();
+        if !fonts.has_fonts() {
+            return;
+        }
+        let style = Text::new("").style(14.0);
+        let long = "Maximum CPU Temperature across every core and package sensor";
+        // One line.
+        let laid = fonts.layout(long, &style, None);
+        let cut = elided(long, &laid, 1, 120.0, |t| fonts.measure(t, &style, None).w).expect("too wide");
+        assert!(cut.ends_with('…') && cut.starts_with("Max"), "{cut}");
+        assert!(fonts.measure(&cut, &style, None).w <= 120.0);
+        assert_eq!(elided("CPU", &fonts.layout("CPU", &style, None), 1, 120.0, |t| fonts.measure(t, &style, None).w), None);
+        // Two wrapped lines.
+        let laid = fonts.layout(long, &style, Some(120.0));
+        assert!(laid.lines.len() > 2);
+        let cut = elided(long, &laid, 2, 120.0, |t| fonts.measure(t, &style, None).w).expect("too many lines");
+        let relaid = fonts.layout(&cut, &style, Some(120.0));
+        assert_eq!(relaid.lines.len(), 2, "{cut}");
+        assert!(cut.ends_with('…'));
+        // Lines after a newline count too.
+        let text = "one\ntwo\nthree";
+        let laid = fonts.layout(text, &style, Some(400.0));
+        assert_eq!(elided(text, &laid, 2, 400.0, |t| fonts.measure(t, &style, None).w).as_deref(), Some("one\ntwo…"));
     }
 }

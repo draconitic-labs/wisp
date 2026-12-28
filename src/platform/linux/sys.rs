@@ -42,6 +42,8 @@ unsafe extern "C" {
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn gethostname(name: *mut u8, len: usize) -> i32;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
 }
 
 pub const POLLIN: i16 = 0x1;
@@ -180,6 +182,66 @@ pub fn memfd(name: &str) -> io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Calls `f` with each part of a shared-memory file of `len` bytes that has
+/// memory behind it; the rest reads as zeros.
+fn with_memory(file: &impl AsRawFd, len: usize, mut f: impl FnMut(std::ops::Range<usize>)) {
+    const SEEK_DATA: i32 = 3;
+    const SEEK_HOLE: i32 = 4;
+    const ENXIO: i32 = 6; // no memory from here to the end
+    // SAFETY: lseek touches no memory of ours; the file offset is unused.
+    let seek = |at: usize, whence| unsafe { lseek(file.as_raw_fd(), at as i64, whence) };
+    let mut at = 0;
+    while at < len {
+        let start = match seek(at, SEEK_DATA) {
+            s if s >= 0 => s as usize,
+            _ if io::Error::last_os_error().raw_os_error() == Some(ENXIO) => return,
+            _ => at,
+        };
+        let end = usize::try_from(seek(start, SEEK_HOLE)).unwrap_or(len).min(len);
+        if start < end {
+            f(start..end);
+        }
+        at = end.max(at + 1);
+    }
+}
+
+/// Copies one shared-memory file over a new one of the same length, by
+/// their shared mappings, without giving memory to what reads as zeros.
+pub fn copy_shared(from: (&impl AsRawFd, &mut Mmap), to: &mut Mmap) {
+    let (file, from) = from;
+    with_memory(file, from.len.min(to.len), |r| {
+        let r = r.start / 4..r.end / 4;
+        to.pixels_mut()[r.clone()].copy_from_slice(&from.pixels_mut()[r]);
+    });
+}
+
+/// Gives back the memory of a shared-memory file's pages that hold only
+/// zeros (a mostly transparent buffer); they still read as zeros.
+pub fn free_zero_pages(file: &impl AsRawFd, map: &mut Mmap) {
+    const PAGE: usize = 4096;
+    const KEEP_SIZE: i32 = 1;
+    const PUNCH_HOLE: i32 = 2;
+    let mut zero: Vec<std::ops::Range<usize>> = Vec::new();
+    with_memory(file, map.len, |r| {
+        let pages = map.pixels_mut()[r.start / 4..r.end / 4].chunks(PAGE / 4);
+        for (i, page) in pages.enumerate() {
+            if page[0] == 0 && page.iter().fold(0, |a, p| a | p) == 0 {
+                let at = r.start + i * PAGE;
+                let end = at + page.len() * 4;
+                match zero.last_mut() {
+                    Some(z) if z.end == at => z.end = end,
+                    _ => zero.push(at..end),
+                }
+            }
+        }
+    });
+    for z in zero {
+        // SAFETY: frees pages of our own file; the mappings stay valid and
+        // read what they read before.
+        unsafe { fallocate(file.as_raw_fd(), PUNCH_HOLE | KEEP_SIZE, z.start as i64, z.len() as i64) };
+    }
+}
+
 /// A pipe with both ends close-on-exec and blocking.
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
@@ -270,6 +332,37 @@ impl Drop for Mmap {
     }
 }
 
+/// The contents of a system file (owned by root, writable by nobody else)
+/// as a mapping shared with every process that reads it, for data kept as
+/// long as the process: fonts. `None` for any other file, which its owner
+/// could truncate under the mapping (reading past the end is fatal).
+/// Package managers replace files rather than writing into them.
+pub fn map_system_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, PoisonError};
+    type Id = (u64, u64, u64, i64);
+    static MAPPED: Mutex<Option<HashMap<Id, &'static [u8]>>> = Mutex::new(None);
+    let file = std::fs::File::open(path).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        return None;
+    }
+    let id = (m.dev(), m.ino(), m.size(), m.mtime());
+    let mut mapped = MAPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mapped = mapped.get_or_insert_with(HashMap::new);
+    if let Some(bytes) = mapped.get(&id) {
+        return Some(bytes);
+    }
+    let map = Mmap::read_only(&file, usize::try_from(m.size()).ok()?).ok()?;
+    // SAFETY: the mapping is never unmapped (`forget`), and nothing but
+    // root can change the file.
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.ptr, map.len) };
+    std::mem::forget(map);
+    mapped.insert(id, bytes);
+    Some(bytes)
+}
+
 /// Read everything from a non-blocking fd until EOF, waiting up to `timeout`.
 pub fn read_all_timeout(fd: &OwnedFd, timeout: std::time::Duration, limit: usize) -> io::Result<Vec<u8>> {
     use std::io::Read;
@@ -298,5 +391,35 @@ pub fn read_all_timeout(fd: &OwnedFd, timeout: std::time::Duration, limit: usize
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn transparent_pages_need_no_memory() {
+        const LEN: usize = 64 * 4096;
+        let new = || {
+            let f = memfd("test").unwrap();
+            f.set_len(LEN as u64).unwrap();
+            let map = Mmap::shared(&f, LEN).unwrap();
+            (f, map)
+        };
+        let kib = |f: &std::fs::File| f.metadata().unwrap().blocks() / 2;
+        let (f, mut map) = new();
+        map.pixels_mut().fill(0);
+        assert_eq!(kib(&f), 256);
+        map.pixels_mut()[10 * 1024 + 7] = 5;
+        map.pixels_mut()[64 * 1024 - 1] = 6;
+        free_zero_pages(&f, &mut map);
+        assert_eq!(kib(&f), 8, "two pages hold something");
+        let (g, mut copy) = new();
+        copy_shared((&f, &mut map), &mut copy);
+        assert_eq!((kib(&f), kib(&g)), (8, 8), "copying reads no hole");
+        assert!(map.bytes() == copy.bytes());
+        assert_eq!((copy.pixels_mut()[10 * 1024 + 7], copy.pixels_mut()[64 * 1024 - 1]), (5, 6));
     }
 }

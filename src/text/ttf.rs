@@ -4,7 +4,8 @@
 //! Font files are untrusted input: every read is bounds-checked and a broken
 //! table degrades to "glyph missing" instead of panicking.
 
-use crate::render::path::Path;
+use crate::geom::Point;
+use crate::render::path::{Path, Verb};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -88,6 +89,8 @@ pub struct Font {
     bitmaps: Option<super::bitmap::Bitmaps>,
     /// Shaping plans already built, by script and direction.
     pub(crate) plans: std::sync::Mutex<HashMap<(super::unicode::Script, bool), std::sync::Arc<super::shape::ShapePlan>>>,
+    /// What the hinter learns about the face, on first use.
+    hints: std::sync::OnceLock<super::hint::FaceHints>,
 }
 
 impl std::fmt::Debug for Font {
@@ -238,6 +241,7 @@ impl Font {
             colr,
             bitmaps,
             plans: Default::default(),
+            hints: Default::default(),
         })
     }
 
@@ -335,6 +339,74 @@ impl Font {
         if g == 0 || g >= self.num_glyphs { None } else { Some(g) }
     }
 
+    pub(crate) fn num_glyphs(&self) -> u16 {
+        self.num_glyphs
+    }
+
+    /// The hinter's analysis of the face.
+    pub(crate) fn hints(&self) -> &super::hint::FaceHints {
+        self.hints.get_or_init(|| super::hint::FaceHints::new(self))
+    }
+
+    /// Call `f` with every character the font maps and its glyph, in
+    /// character order.
+    pub(crate) fn for_each_char(&self, mut f: impl FnMut(u32, u16)) {
+        let r = self.r();
+        // A broken table could claim billions of characters; no real one
+        // has more than Unicode.
+        let mut budget = 0x11_0000u32;
+        let mut emit = |c: u32, g: u32, budget: &mut u32| {
+            *budget = budget.saturating_sub(1);
+            if g != 0 && g < self.num_glyphs as u32 {
+                f(c, g as u16);
+            }
+        };
+        match self.cmap {
+            Cmap::Format4(sub) => {
+                let Some(seg2) = r.u16(sub + 6).map(|v| v as usize) else { return };
+                let (ends, starts) = (sub + 14, sub + 16 + seg2);
+                let (deltas, ranges) = (starts + seg2, starts + 2 * seg2);
+                for i in (0..seg2 / 2).map(|i| i * 2) {
+                    let (Some(end), Some(start), Some(delta), Some(range)) = (r.u16(ends + i), r.u16(starts + i), r.u16(deltas + i), r.u16(ranges + i)) else { return };
+                    for c in start..=end {
+                        if c == 0xffff || budget == 0 {
+                            break;
+                        }
+                        let g = if range == 0 {
+                            c.wrapping_add(delta)
+                        } else {
+                            match r.u16(ranges + i + range as usize + (c - start) as usize * 2) {
+                                Some(0) | None => 0,
+                                Some(g) => g.wrapping_add(delta),
+                            }
+                        };
+                        emit(c as u32, g as u32, &mut budget);
+                    }
+                }
+            }
+            Cmap::Format12(sub) => {
+                let Some(n) = r.u32(sub + 12) else { return };
+                for i in 0..n as usize {
+                    let o = sub + 16 + i * 12;
+                    let (Some(s), Some(e), Some(g0)) = (r.u32(o), r.u32(o + 4), r.u32(o + 8)) else { return };
+                    for c in s..=e.min(0x10_ffff) {
+                        if budget == 0 {
+                            return;
+                        }
+                        emit(c, g0.wrapping_add(c - s) & 0xffff, &mut budget);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Glyph `g`'s points hinted at `px` pixels per em, in 26.6 pixels with
+    /// y up, or `None` if it is not hinted. For comparing with FreeType.
+    #[doc(hidden)]
+    pub fn hinted_points(&self, g: u16, px: f32) -> Option<Vec<(i64, i64)>> {
+        super::hint::hint(self, g, px).map(|(p, _)| p)
+    }
+
     /// Advance width in font units.
     pub fn advance(&self, g: u16) -> f32 {
         let i = g.min(self.num_hmetrics - 1) as usize;
@@ -374,14 +446,29 @@ impl Font {
     /// Glyph outline in font units (y up). `None` for blank glyphs.
     pub fn outline(&self, g: u16) -> Option<Path> {
         let mut path = Path::new();
-        self.outline_into(g, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut path, 0)?;
+        if let Some(cff) = &self.cff {
+            cff.outline(super::ot::Data(&self.data), g, &mut path)?;
+        } else {
+            self.points(g)?.add_to_path(&mut path);
+        }
         if path.verbs.is_empty() { None } else { Some(path) }
     }
 
-    fn outline_into(&self, g: u16, m: [f32; 6], path: &mut Path, depth: u32) -> Option<()> {
+    /// The glyph's outline points in font units, in the font's own order:
+    /// what a hinter analyses. `None` for blank glyphs.
+    pub(crate) fn points(&self, g: u16) -> Option<Points> {
+        let mut pts = Points::default();
         if let Some(cff) = &self.cff {
-            return cff.outline(super::ot::Data(&self.data), g, path);
+            let mut path = Path::new();
+            cff.outline(super::ot::Data(&self.data), g, &mut path)?;
+            pts = Points::from_path(&path);
+        } else {
+            self.points_into(g, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut pts, 0)?;
         }
+        if pts.pts.is_empty() { None } else { Some(pts) }
+    }
+
+    fn points_into(&self, g: u16, m: [f32; 6], out: &mut Points, depth: u32) -> Option<()> {
         if depth > 8 {
             return None;
         }
@@ -389,13 +476,13 @@ impl Font {
         let r = Reader(self.r().slice(off, len)?);
         let ncont = r.i16(0)?;
         if ncont >= 0 {
-            simple_glyph(r, ncont as usize, m, path)
+            simple_glyph(r, ncont as usize, m, out)
         } else {
-            self.composite_glyph(r, m, path, depth)
+            self.composite_glyph(r, m, out, depth)
         }
     }
 
-    fn composite_glyph(&self, r: Reader, m: [f32; 6], path: &mut Path, depth: u32) -> Option<()> {
+    fn composite_glyph(&self, r: Reader, m: [f32; 6], out: &mut Points, depth: u32) -> Option<()> {
         let mut o = 10;
         loop {
             let flags = r.u16(o)?;
@@ -438,7 +525,7 @@ impl Font {
                 m[0] * dx + m[2] * dy + m[4],
                 m[1] * dx + m[3] * dy + m[5],
             ];
-            self.outline_into(glyph, cm, path, depth + 1);
+            self.points_into(glyph, cm, out, depth + 1);
             if flags & 0x20 == 0 {
                 break;
             }
@@ -447,7 +534,7 @@ impl Font {
     }
 }
 
-fn simple_glyph(r: Reader, ncont: usize, m: [f32; 6], path: &mut Path) -> Option<()> {
+fn simple_glyph(r: Reader, ncont: usize, m: [f32; 6], out: &mut Points) -> Option<()> {
     if ncont == 0 {
         return Some(());
     }
@@ -494,59 +581,141 @@ fn simple_glyph(r: Reader, ncont: usize, m: [f32; 6], path: &mut Path) -> Option
     };
     let xs = read_coords(0x02, 0x10, &mut o)?;
     let ys = read_coords(0x04, 0x20, &mut o)?;
-    let tf = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    let tf = |x: f32, y: f32| Point::new(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
 
     let mut start = 0usize;
     for &end in &ends {
         if end < start || end >= npts {
             return None;
         }
-        let pts: Vec<(f32, f32, bool)> = (start..=end).map(|i| {
-            let (x, y) = tf(xs[i], ys[i]);
-            (x, y, flags[i] & 1 != 0)
-        }).collect();
+        for i in start..=end {
+            out.pts.push(tf(xs[i], ys[i]));
+            out.tags.push(if flags[i] & 1 != 0 { ON } else { CONIC });
+        }
+        out.ends.push(out.pts.len() - 1);
         start = end + 1;
-        if pts.len() < 2 {
-            continue;
-        }
-        // Start at an on-curve point, or else at the point implied between
-        // the first two off-curve points, then go round from the point
-        // after `rot` (so from point 1 in the second case).
-        let first_on = pts.iter().position(|p| p.2);
-        let (sx, sy, rot) = match first_on {
-            Some(i) => (pts[i].0, pts[i].1, i),
-            None => {
-                let (a, b) = (pts[0], pts[1]);
-                ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, 0)
-            }
-        };
-        path.move_to(sx, sy);
-        let n = pts.len();
-        let mut ctrl: Option<(f32, f32)> = None;
-        for k in 1..=n {
-            let p = pts[(rot + k) % n];
-            match (p.2, ctrl) {
-                (true, None) => {
-                    path.line_to(p.0, p.1);
-                }
-                (true, Some(c)) => {
-                    path.quad_to(c.0, c.1, p.0, p.1);
-                    ctrl = None;
-                }
-                (false, None) => ctrl = Some((p.0, p.1)),
-                (false, Some(c)) => {
-                    let mid = ((c.0 + p.0) * 0.5, (c.1 + p.1) * 0.5);
-                    path.quad_to(c.0, c.1, mid.0, mid.1);
-                    ctrl = Some((p.0, p.1));
-                }
-            }
-        }
-        if let Some(c) = ctrl {
-            path.quad_to(c.0, c.1, sx, sy);
-        }
-        path.close();
     }
     Some(())
+}
+
+/// An on-curve point.
+pub(crate) const ON: u8 = 0;
+/// A quadratic (`glyf`) control point.
+pub(crate) const CONIC: u8 = 1;
+/// A cubic (`CFF`) control point.
+pub(crate) const CUBIC: u8 = 2;
+
+/// Outline points as a font stores them: on-curve points, quadratic or
+/// cubic control points, and where each contour ends.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Points {
+    pub pts: Vec<Point>,
+    /// [`ON`], [`CONIC`] or [`CUBIC`] for each point.
+    pub tags: Vec<u8>,
+    /// Index of each contour's last point.
+    pub ends: Vec<usize>,
+}
+
+fn mid(a: Point, b: Point) -> Point {
+    Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+}
+
+impl Points {
+    /// Append the outline to `path`. A contour starts at its first
+    /// on-curve point, or else at the point implied between its first two
+    /// (quadratic) control points; contours of fewer than two points draw
+    /// nothing.
+    pub fn add_to_path(&self, path: &mut Path) {
+        let mut start = 0;
+        for &end in &self.ends {
+            let (pts, tags) = (&self.pts[start..=end], &self.tags[start..=end]);
+            start = end + 1;
+            let n = pts.len();
+            if n < 2 {
+                continue;
+            }
+            // Go round from the point after `rot` (from point 1 when the
+            // start is implied).
+            let (s, rot) = match tags.iter().position(|&t| t == ON) {
+                Some(i) => (pts[i], i),
+                None => (mid(pts[0], pts[1]), 0),
+            };
+            path.move_to(s.x, s.y);
+            let mut ctrl: Option<Point> = None;
+            let mut cubic: Vec<Point> = Vec::new();
+            for k in 1..=n {
+                let (p, t) = (pts[(rot + k) % n], tags[(rot + k) % n]);
+                match t {
+                    ON => {
+                        if let Some(c) = ctrl.take() {
+                            path.quad_to(c.x, c.y, p.x, p.y);
+                        } else if cubic.len() == 2 {
+                            path.cubic_to(cubic[0].x, cubic[0].y, cubic[1].x, cubic[1].y, p.x, p.y);
+                        } else {
+                            path.line_to(p.x, p.y);
+                        }
+                        cubic.clear();
+                    }
+                    CUBIC => cubic.push(p),
+                    _ => {
+                        if let Some(c) = ctrl {
+                            let mid = mid(c, p);
+                            path.quad_to(c.x, c.y, mid.x, mid.y);
+                        }
+                        ctrl = Some(p);
+                    }
+                }
+            }
+            if let Some(c) = ctrl {
+                path.quad_to(c.x, c.y, s.x, s.y);
+            } else if cubic.len() == 2 {
+                path.cubic_to(cubic[0].x, cubic[0].y, cubic[1].x, cubic[1].y, s.x, s.y);
+            }
+            path.close();
+        }
+    }
+
+    /// The points of a path of lines and cubics (a `CFF` outline). A
+    /// contour's closing point is dropped when it repeats its first.
+    pub fn from_path(path: &Path) -> Points {
+        let mut out = Points::default();
+        let mut start = 0;
+        let close = |out: &mut Points, start: &mut usize| {
+            let n = out.pts.len();
+            if n > *start + 1 && out.tags[n - 1] == ON && out.pts[n - 1] == out.pts[*start] {
+                out.pts.pop();
+                out.tags.pop();
+            }
+            if out.pts.len() > *start {
+                out.ends.push(out.pts.len() - 1);
+            }
+            *start = out.pts.len();
+        };
+        for v in &path.verbs {
+            match *v {
+                Verb::Move(p) => {
+                    close(&mut out, &mut start);
+                    out.pts.push(p);
+                    out.tags.push(ON);
+                }
+                Verb::Line(p) => {
+                    out.pts.push(p);
+                    out.tags.push(ON);
+                }
+                Verb::Quad(c, p) => {
+                    out.pts.extend([c, p]);
+                    out.tags.extend([CONIC, ON]);
+                }
+                Verb::Cubic(c1, c2, p) => {
+                    out.pts.extend([c1, c2, p]);
+                    out.tags.extend([CUBIC, CUBIC, ON]);
+                }
+                Verb::Close => close(&mut out, &mut start),
+            }
+        }
+        close(&mut out, &mut start);
+        out
+    }
 }
 
 fn parse_kern(r: Reader, k: usize, out: &mut HashMap<u32, i16>) {
@@ -592,7 +761,6 @@ mod tests {
     #[test]
     fn contour_of_off_curve_points() {
         use crate::geom::Point as P;
-        use crate::render::path::Verb;
         let mut g: Vec<u8> = Vec::new();
         for v in [1i16, -100, -100, 100, 100] {
             g.extend_from_slice(&v.to_be_bytes());
@@ -601,8 +769,10 @@ mod tests {
         for v in [100i16, -200, 0, 200, 100, 0, -200, 0] {
             g.extend_from_slice(&v.to_be_bytes());
         }
+        let mut pts = Points::default();
+        simple_glyph(Reader(&g), 1, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut pts).unwrap();
         let mut path = Path::new();
-        simple_glyph(Reader(&g), 1, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut path).unwrap();
+        pts.add_to_path(&mut path);
         assert_eq!(
             path.verbs,
             vec![

@@ -12,7 +12,7 @@ use crate::render::Renderer;
 use crate::text::Fonts;
 use crate::ui::widgets::chrome::{Frame, edge_cursor, frame_edge, title_bar};
 use crate::ui::access::{AccessAction, AccessTree};
-use crate::ui::{Clipboard, Damage, Element, Env, Theme, UiTree, WidgetId, WindowRequest};
+use crate::ui::{Clipboard, Damage, Element, Env, Theme, TooltipInfo, UiTree, WidgetId, WindowRequest};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,6 +57,20 @@ pub trait App: Sized + 'static {
     /// layer surface the compositor closed, or the session lock. Apps that
     /// open only ordinary windows can ignore it.
     fn display(&mut self, _event: DisplayEvent, _cx: &mut Ctx<Self::Message>) {}
+
+    /// A tooltip appeared, changed or went away (`None`) in `window`
+    /// (see [`crate::ui::tooltip`]). Return true to show it yourself, in a
+    /// surface of your own (a panel's tooltips go outside the panel);
+    /// false lets wisp draw it inside the window.
+    fn tooltip(&mut self, _window: WindowId, _tip: Option<&TooltipInfo>, _cx: &mut Ctx<Self::Message>) -> bool {
+        false
+    }
+
+    /// How long the pointer rests on an element before its tooltip shows;
+    /// `None` turns tooltips off. Read when a window opens.
+    fn tooltip_delay(&self) -> Option<Duration> {
+        Some(crate::ui::tooltip::DEFAULT_DELAY)
+    }
 }
 
 /// Events about the display as a whole, delivered to [`App::display`].
@@ -113,9 +127,17 @@ pub struct Ctx<'a, M> {
     commands: &'a mut Vec<Command<M>>,
     next_window: &'a mut u32,
     proxy: &'a Proxy<M>,
+    /// The windows this update can change; `None` for all of them.
+    only: Option<Vec<WindowId>>,
 }
 
 impl<M: Send + 'static> Ctx<'_, M> {
+    /// Promise that this update changes the view of no window but
+    /// `windows` (and ones it opens), so the others are not built again.
+    /// Without this, `App::view` runs for every window after each update.
+    pub fn changes_only(&mut self, windows: impl IntoIterator<Item = WindowId>) {
+        self.only = Some(windows.into_iter().collect());
+    }
     /// Exit the event loop after this update.
     pub fn quit(&mut self) {
         self.commands.push(Command::Quit);
@@ -178,6 +200,8 @@ struct Win<M> {
     access_stale: bool,
     /// What the backend was last told for the input method.
     ime_sent: Option<ImeState>,
+    /// The tooltip the app was last told of.
+    tip_sent: Option<TooltipInfo>,
 }
 
 struct BackendClipboard<'a>(&'a mut dyn Backend);
@@ -204,8 +228,8 @@ pub(crate) struct Core<A: App> {
     quit: bool,
     app_timers: Vec<(Instant, A::Message)>,
     widget_timers: HashMap<TimerKey, Instant>,
-    /// Assistive technology was connected at the last update.
-    access_on: bool,
+    /// The accessibility session the windows were last described to.
+    access_session: u32,
 }
 
 impl<A: App> Core<A> {
@@ -223,7 +247,7 @@ impl<A: App> Core<A> {
             quit: false,
             app_timers: Vec::new(),
             widget_timers: HashMap::new(),
-            access_on: false,
+            access_session: 0,
         }
     }
 
@@ -232,7 +256,7 @@ impl<A: App> Core<A> {
             self.open_window(WindowId::MAIN, opts, backend)?;
         }
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         self.app.init(&mut cx);
         self.commands = cmds;
         self.process_commands(backend);
@@ -244,6 +268,7 @@ impl<A: App> Core<A> {
         let csd = opts.decorations && opts.role == SurfaceRole::Toplevel && backend.needs_client_decorations(handle);
         let mut tree = UiTree::new();
         tree.resize(opts.size, 1.0);
+        tree.set_tooltip_delay(self.app.tooltip_delay());
         self.wins.push(Win {
             id,
             handle,
@@ -261,6 +286,7 @@ impl<A: App> Core<A> {
             cursor: Cursor::Default,
             access_stale: true,
             ime_sent: None,
+            tip_sent: None,
         });
         Ok(())
     }
@@ -274,16 +300,21 @@ impl<A: App> Core<A> {
             return;
         }
         let mut cmds = std::mem::take(&mut self.commands);
+        let mut only = Some(Vec::new());
         for m in msgs {
-            let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+            let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
             self.app.update(m, &mut cx);
+            only = only.zip(cx.only).map(|(mut all, o)| {
+                all.extend(o);
+                all
+            });
         }
         self.commands = cmds;
         let theme = self.app.theme();
         let theme_changed = theme != self.theme;
         self.theme = theme;
         for w in &mut self.wins {
-            w.needs_rebuild = true;
+            w.needs_rebuild |= theme_changed || only.as_ref().is_none_or(|o| o.contains(&w.id));
             if theme_changed {
                 w.full_redraw = true;
             }
@@ -324,7 +355,47 @@ impl<A: App> Core<A> {
             let w = self.wins.remove(i);
             backend.destroy_window(w.handle);
             self.widget_timers.retain(|k, _| k.0 != id);
+            if w.tip_sent.is_some() {
+                self.tell_tooltip(id, None);
+            }
         }
+    }
+
+    /// Tells the app of `window`'s tooltip; returns whether it shows it.
+    fn tell_tooltip(&mut self, window: WindowId, tip: Option<&TooltipInfo>) -> bool {
+        let mut cmds = std::mem::take(&mut self.commands);
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
+        let taken = self.app.tooltip(window, tip, &mut cx);
+        self.commands = cmds;
+        for w in &mut self.wins {
+            w.needs_rebuild = true;
+        }
+        taken
+    }
+
+    /// Tells the app of tooltips that appeared, changed or went away since
+    /// the last call. Returns whether anything changed (the windows then
+    /// need another update).
+    fn sync_tooltips(&mut self) -> bool {
+        let mut changed = false;
+        for i in 0..self.wins.len() {
+            let w = &self.wins[i];
+            if w.tree.needs_layout {
+                continue;
+            }
+            let now = w.tree.tooltip();
+            if now == w.tip_sent {
+                continue;
+            }
+            let id = w.id;
+            let taken = self.tell_tooltip(id, now.as_ref());
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+                w.tree.set_tooltip_overlay(if taken { None } else { now.as_ref() });
+                w.tip_sent = now;
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn close_lock_windows(&mut self, backend: &mut dyn Backend) {
@@ -336,7 +407,7 @@ impl<A: App> Core<A> {
 
     fn display_event(&mut self, ev: DisplayEvent) {
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         self.app.display(ev, &mut cx);
         self.commands = cmds;
         for w in &mut self.wins {
@@ -378,6 +449,9 @@ impl<A: App> Core<A> {
             let t0 = Instant::now();
             if w.tree.needs_layout {
                 w.tree.layout(&mut self.fonts, &self.theme);
+            }
+            for (d, id, token) in std::mem::take(&mut w.tree.requests.timers) {
+                self.widget_timers.insert(TimerKey(w.id, id, token), Instant::now() + d);
             }
             if !(w.tree.needs_paint || w.full_redraw) || !backend.can_present(w.handle) {
                 continue;
@@ -427,18 +501,22 @@ impl<A: App> Core<A> {
                 backend.request_frame(w.handle);
             }
         }
-        // Assistive technology sees what was just painted; a bridge that
-        // has just connected sees every window. A tree not yet laid out has
-        // no widget ids; it is sent once it is painted.
-        let on = backend.access_active();
-        let fresh = on && !self.access_on;
-        self.access_on = on;
-        if on {
+        // Assistive technology sees what was just painted; one that has just
+        // begun to listen sees every window. A tree not yet laid out has no
+        // widget ids; it is sent once it is painted.
+        let session = backend.access_session();
+        let fresh = session != self.access_session;
+        self.access_session = session;
+        if session != 0 {
+            let mut trees = Vec::new();
             for w in &mut self.wins {
                 if (w.access_stale || fresh) && !w.tree.needs_layout {
-                    backend.update_access(w.handle, w.tree.access_tree(&w.title));
+                    trees.push((w.handle, w.tree.access_tree(&w.title)));
                     w.access_stale = false;
                 }
+            }
+            if fresh || !trees.is_empty() {
+                backend.update_access(trees);
             }
         }
         // The input method follows the focused text field.
@@ -474,7 +552,7 @@ impl<A: App> Core<A> {
 
     fn request_close(&mut self, id: WindowId, backend: &mut dyn Backend) {
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         let close = self.app.close_requested(id, &mut cx);
         self.commands = cmds;
         if close {
@@ -717,6 +795,10 @@ pub fn run_until_quit_with<A: App>(app: A, backend: &mut dyn Backend) -> std::io
     run_loop(app, None, backend)
 }
 
+/// A turn of the event loop this long is reported on stderr: the app looked
+/// frozen, and its display server may have given up on it.
+const SLOW_TURN: Duration = Duration::from_millis(300);
+
 /// The event loop. With a first window it ends when the last window closes;
 /// without one, only on [`Ctx::quit`].
 fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
@@ -728,16 +810,33 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
     let mut core = Core::new(app, fonts, backend.waker());
     core.init(first, backend)?;
     let mut events = Vec::new();
+    let mut woke = Instant::now();
+    let mut stepped = woke;
     loop {
         core.process_commands(backend);
         if core.quit || (core.wins.is_empty() && !until_quit) {
             return Ok(());
         }
         core.update_windows(backend);
+        // A tooltip the app shows itself opens or changes its surface now.
+        for _ in 0..3 {
+            if !core.sync_tooltips() {
+                break;
+            }
+            core.process_commands(backend);
+            core.update_windows(backend);
+        }
         let timeout = core.next_deadline().map(|d| d.saturating_duration_since(Instant::now()));
+        let busy = woke.elapsed();
+        if busy >= SLOW_TURN {
+            let step = stepped - woke;
+            eprintln!("wisp: not responding for {} ms ({} ms in events and messages, {} ms in drawing)", busy.as_millis(), step.as_millis(), (busy - step).as_millis());
+        }
         backend.wait(timeout, &mut events)?;
+        woke = Instant::now();
         let batch = std::mem::take(&mut events);
         core.step(backend, batch);
+        stepped = Instant::now();
     }
 }
 
@@ -776,6 +875,13 @@ impl<A: App> Headless<A> {
             let _ = Backend::wait(&mut self.backend, None, &mut events);
             self.core.step(&mut self.backend, events);
             self.core.update_windows(&mut self.backend);
+            for _ in 0..3 {
+                if !self.core.sync_tooltips() {
+                    break;
+                }
+                self.core.process_commands(&mut self.backend);
+                self.core.update_windows(&mut self.backend);
+            }
             if self.backend.pending.is_empty() && self.core.proxy.queue.lock().map(|q| q.is_empty()).unwrap_or(true) {
                 break;
             }
@@ -798,6 +904,11 @@ impl<A: App> Headless<A> {
 
     pub fn app(&self) -> &A {
         &self.core.app
+    }
+
+    /// The tooltip `w` shows now (wisp's own or the app's).
+    pub fn tooltip(&self, w: WindowId) -> Option<TooltipInfo> {
+        self.core.wins.iter().find(|x| x.id == w).and_then(|x| x.tip_sent.clone())
     }
 
     pub fn send(&mut self, m: A::Message) {

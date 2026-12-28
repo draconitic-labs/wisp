@@ -328,13 +328,14 @@ pub trait Backend {
     fn waker(&self) -> Waker;
     fn clipboard_set(&mut self, text: String);
     fn clipboard_get(&mut self) -> Option<String>;
-    /// Whether assistive technology is connected. While it is not, the
-    /// runtime does not build accessibility trees.
-    fn access_active(&self) -> bool {
-        false
+    /// 0 while no assistive technology wants to know what the windows
+    /// show; the runtime then builds no accessibility trees. Another
+    /// number than before asks for every window's tree again.
+    fn access_session(&self) -> u32 {
+        0
     }
-    /// What assistive technology should now see of a window.
-    fn update_access(&mut self, _w: Handle, _tree: AccessTree) {}
+    /// What assistive technology should now see of these windows.
+    fn update_access(&mut self, _trees: Vec<(Handle, AccessTree)>) {}
     /// Tell the input method about the window's focused text field, or
     /// that it has none.
     fn set_ime(&mut self, _w: Handle, _state: Option<ImeState>) {}

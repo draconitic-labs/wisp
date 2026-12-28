@@ -202,6 +202,10 @@ pub struct Scratch {
     acc: Vec<f32>,
     polys: Vec<Vec<Point>>,
     strokes: Vec<Vec<Point>>,
+    /// An image's source columns for each device column, and its last two
+    /// source rows scaled to the device's width.
+    columns: Vec<(u32, u32, u32)>,
+    lines: [Vec<u32>; 2],
 }
 
 impl Target<'_> {
@@ -397,7 +401,7 @@ impl Target<'_> {
         polys.clear();
         strokes.clear();
         path.flatten(scale, offset, 0.05, &mut polys);
-        // Closed subpaths already end on their first point (see `flatten`).
+        // Closed subpaths end on their first point (see `flatten`).
         super::path::stroke_polylines(&polys, width, false, cap, &mut strokes);
         self.fill_polys(&strokes, paint, s);
         s.polys = polys;
@@ -418,6 +422,36 @@ impl Target<'_> {
                 let a = mrow[(xx - x) as usize] as u32;
                 if a != 0 {
                     row[xx as usize] = blend_cov(row[xx as usize], c, a);
+                }
+            }
+        }
+    }
+
+    /// Blend a subpixel coverage mask ([`crate::text::GlyphImage::lcd`])
+    /// tinted with `color` at integer position. Each colour channel of an
+    /// opaque pixel takes its own coverage, as Qt blends subpixel text;
+    /// translucent pixels, whose final background is unknown, take the
+    /// plain coverage instead. With `gamma`, opaque pixels blend in linear
+    /// light.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_lcd_mask(&mut self, mask: &[u32], mw: i32, mh: i32, x: i32, y: i32, color: Color, gamma: bool) {
+        let dst = IRect::new(x, y, mw, mh).intersect(&self.clip);
+        if dst.is_empty() {
+            return;
+        }
+        let c = color.premul();
+        let linear = gamma.then(|| (color, LinearLut::get()));
+        for yy in dst.y..dst.bottom() {
+            let mrow = &mask[((yy - y) * mw) as usize..((yy - y + 1) * mw) as usize];
+            let row = self.row(yy);
+            for xx in dst.x..dst.right() {
+                let m = mrow[(xx - x) as usize];
+                if m & 0x00ff_ffff != 0 {
+                    let d = &mut row[xx as usize];
+                    *d = match linear {
+                        Some((color, lut)) if *d >> 24 == 255 => lut.blend(*d, color, m),
+                        _ => lcd_blend(*d, c, m),
+                    };
                 }
             }
         }
@@ -451,52 +485,55 @@ impl Target<'_> {
             }
             return;
         }
-        s.row.resize(b.w as usize, 0.0);
+        // Scaled across first, each source row once however many device rows
+        // it is part of, then down.
+        let (kx, ky) = if aligned { (1.0, 1.0) } else { (kx, ky) };
+        let Scratch { row, columns, lines, .. } = s;
+        columns.clear();
+        columns.extend((b.x..b.right()).map(|x| between((x as f32 + 0.5 - r.x) * kx - 0.5, sw)));
+        let mut held = [None; 2];
+        row.resize(b.w as usize, 0.0);
         for y in b.y..b.bottom() {
-            let row_cov = &mut s.row[..b.w as usize];
+            let row_cov = &mut row[..b.w as usize];
             row_cov.fill(0.0);
             rrect_row(&r, &radii, y, b.x, row_cov, 1.0);
-            let sy = (y as f32 + 0.5 - r.y) * ky - 0.5;
-            let srow = y - r.y as i32;
-            let start = y as usize * self.stride;
-            for x in b.x..b.right() {
-                let cov = row_cov[(x - b.x) as usize];
-                if cov <= 0.0 {
-                    continue;
+            let (y0, y1, fy) = between((y as f32 + 0.5 - r.y) * ky - 0.5, sh);
+            for y in [y0 as usize, y1 as usize] {
+                if held[y % 2].replace(y) != Some(y) {
+                    let from = &src[y * sw as usize..][..sw as usize];
+                    let line = &mut lines[y % 2];
+                    line.clear();
+                    line.extend(columns.iter().map(|&(x0, x1, fx)| mix(from[x0 as usize], from[x1 as usize], fx)));
                 }
-                let px = if aligned {
-                    let sx = (x - r.x as i32).clamp(0, sw - 1);
-                    src[(srow.clamp(0, sh - 1) * sw + sx) as usize]
-                } else {
-                    let sx = (x as f32 + 0.5 - r.x) * kx - 0.5;
-                    bilinear(src, sw, sh, sx, sy)
-                };
-                let a = ((cov * op as f32) + 0.5) as u32;
-                let d = &mut self.data[start + x as usize];
-                *d = blend_cov(*d, px, a.min(255));
+            }
+            let (top, bottom) = (&lines[y0 as usize % 2], &lines[y1 as usize % 2]);
+            let to = y as usize * self.stride + b.x as usize;
+            let out = &mut self.data[to..to + b.w as usize];
+            for (((d, &cov), &t), &u) in out.iter_mut().zip(&*row_cov).zip(top).zip(bottom) {
+                // `blend_cov` without its branches, for the compiler to do
+                // several pixels at once.
+                let a = ((cov * op as f32 + 0.5) as i32).min(255);
+                let p = mul8x4(mix(t, u, fy), a as u32);
+                let under = p.wrapping_add(mul8x4(*d, 255 - (p >> 24)));
+                *d = if p >> 24 == 0 { *d } else { under };
             }
         }
     }
 }
 
-fn bilinear(src: &[u32], w: i32, h: i32, x: f32, y: f32) -> u32 {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let (x0, y0) = (x as i32, y as i32);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let fx = ((x - x0 as f32) * 256.0) as u32;
-    let fy = ((y - y0 as f32) * 256.0) as u32;
-    let p = |xx: i32, yy: i32| src[(yy * w + xx) as usize];
-    let lerp = |a: u32, b: u32, t: u32| -> u32 {
-        // Per-channel a + (b - a) * t / 256 using two-channel arithmetic.
-        let t = t.min(256);
-        let rb = ((a & 0x00ff_00ff) * (256 - t) + (b & 0x00ff_00ff) * t) >> 8;
-        let ag = ((a >> 8) & 0x00ff_00ff) * (256 - t) + ((b >> 8) & 0x00ff_00ff) * t;
-        (rb & 0x00ff_00ff) | (ag & 0xff00_ff00)
-    };
-    let top = lerp(p(x0, y0), p(x1, y0), fx);
-    let bot = lerp(p(x0, y1), p(x1, y1), fx);
-    lerp(top, bot, fy)
+/// The two of `n` samples that `at` lies between, and how far along in 256ths.
+fn between(at: f32, n: i32) -> (u32, u32, u32) {
+    let at = at.clamp(0.0, (n - 1) as f32);
+    let i = at as i32;
+    (i as u32, (i + 1).min(n - 1) as u32, ((at - i as f32) * 256.0) as u32)
+}
+
+/// Each channel's `a + (b - a) * t / 256`, two channels at a time.
+#[inline(always)]
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let rb = ((a & 0x00ff_00ff) * (256 - t) + (b & 0x00ff_00ff) * t) >> 8;
+    let ag = ((a >> 8) & 0x00ff_00ff) * (256 - t) + ((b >> 8) & 0x00ff_00ff) * t;
+    (rb & 0x00ff_00ff) | (ag & 0xff00_ff00)
 }
 
 /// Fast erf approximation (Abramowitz–Stegun style, max error ~5e-4).
@@ -622,6 +659,66 @@ fn accumulate_line(acc: &mut [f32], stride: usize, w: f32, h: usize, p0: Point, 
     }
 }
 
+/// One pixel of [`Target::draw_lcd_mask`]: `m` is `grey << 24 | r << 16 |
+/// g << 8 | b` coverage, `c` premultiplied.
+#[inline]
+fn lcd_blend(d: u32, c: u32, m: u32) -> u32 {
+    if d >> 24 != 255 {
+        return blend_cov(d, c, m >> 24);
+    }
+    if m & 0x00ff_ffff == 0x00ff_ffff {
+        return blend(d, c);
+    }
+    let s = blend(d, c);
+    let ch = |v: u32, sh: u32| (v >> sh) & 255;
+    let mix = |sh: u32| {
+        let a = ch(m, sh);
+        let x = ch(s, sh) * a + ch(d, sh) * (255 - a);
+        ((x + (x >> 8) + 0x80) >> 8) << sh
+    };
+    0xff00_0000 | mix(16) | mix(8) | mix(0)
+}
+
+/// sRGB to linear light and back, for [`Target::draw_lcd_mask`] with
+/// gamma.
+struct LinearLut {
+    /// sRGB value to linear light, 0..=4095.
+    lin: [u16; 256],
+    /// Linear light (0..=4095) to sRGB value.
+    srgb: [u8; 4096],
+}
+
+impl LinearLut {
+    fn get() -> &'static LinearLut {
+        static LUT: std::sync::OnceLock<Box<LinearLut>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let to_lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            let to_srgb = |l: f32| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+            let mut lut = Box::new(LinearLut { lin: [0; 256], srgb: [0; 4096] });
+            for (i, v) in lut.lin.iter_mut().enumerate() {
+                *v = (to_lin(i as f32 / 255.0) * 4095.0).round() as u16;
+            }
+            for (i, v) in lut.srgb.iter_mut().enumerate() {
+                *v = (to_srgb(i as f32 / 4095.0) * 255.0).round() as u8;
+            }
+            lut
+        })
+    }
+
+    /// `color` over the opaque pixel `d` with subpixel coverage `m`, each
+    /// channel mixed in linear light.
+    fn blend(&self, d: u32, color: Color, m: u32) -> u32 {
+        let a = color.a as i32;
+        let mix = |sh: u32, fg: u8| {
+            let cov = ((m >> sh) & 255) as i32 * a / 255;
+            let dl = self.lin[((d >> sh) & 255) as usize] as i32;
+            let l = dl + (self.lin[fg as usize] as i32 - dl) * cov / 255;
+            (self.srgb[l as usize] as u32) << sh
+        };
+        0xff00_0000 | mix(16, color.r) | mix(8, color.g) | mix(0, color.b)
+    }
+}
+
 /// Rasterize closed polylines (already in mask space) into a `w`×`h` 8-bit
 /// coverage mask, nonzero rule. Used for glyphs and cursor images.
 pub fn rasterize_mask(polys: &[Vec<Point>], w: usize, h: usize, acc: &mut Vec<f32>) -> Vec<u8> {
@@ -659,6 +756,39 @@ mod tests {
     use super::*;
     use crate::render::path::Path;
 
+    #[test]
+    fn subpixel_text_blends_per_channel_on_opaque_pixels() {
+        let (white, black) = (0xffff_ffffu32, 0xff00_0000u32);
+        // Red subpixel covered: red goes dark, green and blue stay.
+        assert_eq!(lcd_blend(white, black, 0x55ff_0000), 0xff00_ffff);
+        // Half coverage rounds as Qt's qt_div_255.
+        assert_eq!(lcd_blend(white, black, 0x8080_8080), 0xff7f_7f7f);
+        // Full coverage is plain source-over.
+        let half_red = Color::rgba(255, 0, 0, 128).premul();
+        assert_eq!(lcd_blend(white, half_red, 0xffff_ffff), blend(white, half_red));
+    }
+
+    #[test]
+    fn gamma_blends_subpixel_text_in_linear_light() {
+        let lut = LinearLut::get();
+        let (bg, fg) = (0xff00_0000u32, Color::WHITE);
+        // Half coverage of white on black is mid-grey in light (188), not
+        // in sRGB values (128).
+        let px = lut.blend(bg, fg, 0x8080_8080);
+        assert!((187..=189).contains(&(px & 255)), "{px:x}");
+        assert_eq!(lut.blend(bg, fg, 0xffff_ffff), 0xffff_ffff);
+        assert_eq!(lut.blend(0xff12_3456, fg, 0), 0xff12_3456);
+    }
+
+    #[test]
+    fn subpixel_text_is_grey_on_translucent_pixels() {
+        let white = Color::WHITE.premul();
+        // The grey coverage (top byte) applies, not the channels.
+        assert_eq!(lcd_blend(0, white, 0x80ff_0000), blend_cov(0, white, 0x80));
+        let px = lcd_blend(0x4000_0000, white, 0x80ff_0000);
+        assert!((px >> 16) & 255 == px & 255);
+    }
+
     fn target(buf: &mut Vec<u32>, w: i32, h: i32) -> Target<'_> {
         buf.resize((w * h) as usize, 0);
         Target::new(buf, w, h, w as usize)
@@ -695,6 +825,56 @@ mod tests {
         }
     }
 
+    /// Every pixel of an image sampled by itself, as the definition of what
+    /// `draw_image` draws.
+    fn draw_image_by_pixel(t: &mut Target, src: &[u32], (sw, sh): (i32, i32), r: Rect, radii: Radii, opacity: f32) {
+        let b = r.round_out().intersect(&t.clip);
+        let op = (opacity * 255.0 + 0.5) as u32;
+        let mut row = vec![0.0; b.w as usize];
+        for y in b.y..b.bottom() {
+            row.fill(0.0);
+            rrect_row(&r, &radii.fit(r.w, r.h), y, b.x, &mut row, 1.0);
+            let (y0, y1, fy) = between((y as f32 + 0.5 - r.y) * (sh as f32 / r.h) - 0.5, sh);
+            for x in b.x..b.right() {
+                let (x0, x1, fx) = between((x as f32 + 0.5 - r.x) * (sw as f32 / r.w) - 0.5, sw);
+                let p = |x: u32, y: u32| src[(y as i32 * sw + x as i32) as usize];
+                let px = mix(mix(p(x0, y0), p(x1, y0), fx), mix(p(x0, y1), p(x1, y1), fx), fy);
+                let d = &mut t.data[(y * t.width + x) as usize];
+                *d = blend_cov(*d, px, ((row[(x - b.x) as usize] * op as f32 + 0.5) as u32).min(255));
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaled_image_is_the_same_as_pixel_by_pixel() {
+        let (w, h, sw, sh) = (61, 47, 23, 19);
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let src: Vec<u32> = (0..sw * sh).map(|_| Color::rgba(next() as u8, next() as u8, next() as u8, (next() as u8).saturating_mul(2)).premul()).collect();
+        let back: Vec<u32> = (0..w * h).map(|_| next() | 0xff00_0000).collect();
+        let mut s = Scratch::default();
+        for (r, radius) in [
+            (Rect::new(3.0, 2.0, 46.0, 38.0), 0.0),
+            (Rect::new(3.25, 2.5, 23.0, 19.0), 0.0),
+            (Rect::new(3.0, 2.0, 23.0, 19.0), 6.0),
+            (Rect::new(-9.7, -4.2, 88.3, 70.1), 12.0),
+            (Rect::new(20.4, 20.6, 7.3, 5.9), 2.0),
+        ] {
+            for opacity in [1.0, 0.7, 0.0] {
+                let (mut a, mut b) = (back.clone(), back.clone());
+                let (mut t, mut u) = (target(&mut a, w, h), target(&mut b, w, h));
+                t.clip = IRect::new(2, 3, 50, 40);
+                u.clip = t.clip;
+                t.draw_image(&src, sw, sh, r, Radii::all(radius), opacity, &mut s);
+                draw_image_by_pixel(&mut u, &src, (sw, sh), r, Radii::all(radius), opacity);
+                assert!(a == b, "{r:?} at {opacity}");
+            }
+        }
+    }
+
     #[test]
     fn rect_fill_covers_exactly() {
         let mut buf = Vec::new();
@@ -714,6 +894,49 @@ mod tests {
         let mut s = Scratch::default();
         t.fill_rrect(Rect::new(2.5, 2.0, 4.0, 4.0), Radii::ZERO, &Color::WHITE.into(), &mut s);
         assert!(alpha(&t, 2, 3).abs_diff(128) <= 1);
+    }
+
+    /// Strokes against the exact shape: every point within half the width
+    /// of the line, sampled 16 × 16 to the pixel.
+    #[test]
+    fn strokes_cover_what_lies_near_the_line() {
+        use crate::render::path::{LineCap, Path};
+        let c = Point::new(16.3, 15.8);
+        let mut arc = Path::new();
+        arc.arc(c, 11.0, 1.0, 4.4, true);
+        let mut zigzag = Path::new();
+        zigzag.move_to(4.0, 4.5).line_to(9.2, 25.0).line_to(13.1, 6.0).line_to(27.0, 6.8);
+        let cases = [(Path::circle(c, 11.0), 3.0), (arc, 3.0), (Path::circle(c, 11.0), 1.0), (zigzag, 2.0)];
+        let errors = cases.map(|(path, width)| {
+            let mut buf = Vec::new();
+            let mut t = target(&mut buf, 32, 32);
+            t.stroke_path(&path, 1.0, Point::ZERO, (width, LineCap::Round), &Paint::Solid(Color::WHITE), &mut Scratch::default());
+            let mut lines = Vec::new();
+            path.flatten(1.0, Point::ZERO, 0.001, &mut lines);
+            let near = |x: f32, y: f32| {
+                lines[0].windows(2).any(|s| {
+                    let (a, b) = (s[0], s[1]);
+                    let (dx, dy) = (b.x - a.x, b.y - a.y);
+                    let l = (dx * dx + dy * dy).max(1e-12);
+                    let u = (((x - a.x) * dx + (y - a.y) * dy) / l).clamp(0.0, 1.0);
+                    (x - a.x - u * dx).powi(2) + (y - a.y - u * dy).powi(2) <= width * width / 4.0
+                })
+            };
+            let (mut worst, mut sum) = (0.0f32, 0.0f32);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let hits = (0..256).filter(|i| near(x as f32 + (i % 16) as f32 / 16.0 + 1.0 / 32.0, y as f32 + (i / 16) as f32 / 16.0 + 1.0 / 32.0)).count();
+                    let e = ((t.data[y * 32 + x] >> 24) as f32 / 255.0 - hits as f32 / 256.0).abs();
+                    worst = worst.max(e);
+                    sum += e;
+                }
+            }
+            (worst, sum / 1024.0)
+        });
+        // The greatest and the mean error in a pixel's coverage; round ends
+        // and corners are polygons of few sides.
+        let most = [(0.05, 0.004), (0.1, 0.004), (0.05, 0.004), (0.12, 0.004)];
+        assert!(errors.iter().zip(most).all(|(e, m)| e.0 < m.0 && e.1 < m.1), "{errors:?}");
     }
 
     #[test]

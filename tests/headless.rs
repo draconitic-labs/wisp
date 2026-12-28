@@ -132,3 +132,35 @@ fn backspace_removes_one_vowel_sign() {
     press(&mut h, Key::Backspace);
     assert_eq!(h.app().name, "क");
 }
+
+#[test]
+fn an_update_can_name_the_windows_it_changes() {
+    use std::cell::Cell;
+    /// Counts how often each of two windows is built.
+    struct Two {
+        second: Option<WindowId>,
+        built: [Cell<u32>; 2],
+    }
+    impl App for Two {
+        type Message = Option<bool>;
+        fn update(&mut self, m: Option<bool>, cx: &mut Ctx<Option<bool>>) {
+            match m {
+                None => self.second = Some(cx.open_window(WindowOptions::new("second"))),
+                Some(first) => cx.changes_only(if first { Some(WindowId::MAIN) } else { self.second }),
+            }
+        }
+        fn view(&self, w: WindowId) -> Element<Option<bool>> {
+            let n = &self.built[usize::from(w != WindowId::MAIN)];
+            n.set(n.get() + 1);
+            text("x").into()
+        }
+    }
+    let mut h = Headless::new(Two { second: None, built: Default::default() }, WindowOptions::new("first"), 1.0);
+    h.send(None);
+    let built = |h: &Headless<Two>| [h.app().built[0].get(), h.app().built[1].get()];
+    let [a, b] = built(&h);
+    h.send(Some(true));
+    assert_eq!(built(&h), [a + 1, b]);
+    h.send(Some(false));
+    assert_eq!(built(&h), [a + 1, b + 1]);
+}

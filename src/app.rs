@@ -127,9 +127,17 @@ pub struct Ctx<'a, M> {
     commands: &'a mut Vec<Command<M>>,
     next_window: &'a mut u32,
     proxy: &'a Proxy<M>,
+    /// The windows this update can change; `None` for all of them.
+    only: Option<Vec<WindowId>>,
 }
 
 impl<M: Send + 'static> Ctx<'_, M> {
+    /// Promise that this update changes the view of no window but
+    /// `windows` (and ones it opens), so the others are not built again.
+    /// Without this, `App::view` runs for every window after each update.
+    pub fn changes_only(&mut self, windows: impl IntoIterator<Item = WindowId>) {
+        self.only = Some(windows.into_iter().collect());
+    }
     /// Exit the event loop after this update.
     pub fn quit(&mut self) {
         self.commands.push(Command::Quit);
@@ -248,7 +256,7 @@ impl<A: App> Core<A> {
             self.open_window(WindowId::MAIN, opts, backend)?;
         }
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         self.app.init(&mut cx);
         self.commands = cmds;
         self.process_commands(backend);
@@ -292,16 +300,21 @@ impl<A: App> Core<A> {
             return;
         }
         let mut cmds = std::mem::take(&mut self.commands);
+        let mut only = Some(Vec::new());
         for m in msgs {
-            let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+            let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
             self.app.update(m, &mut cx);
+            only = only.zip(cx.only).map(|(mut all, o)| {
+                all.extend(o);
+                all
+            });
         }
         self.commands = cmds;
         let theme = self.app.theme();
         let theme_changed = theme != self.theme;
         self.theme = theme;
         for w in &mut self.wins {
-            w.needs_rebuild = true;
+            w.needs_rebuild |= theme_changed || only.as_ref().is_none_or(|o| o.contains(&w.id));
             if theme_changed {
                 w.full_redraw = true;
             }
@@ -351,7 +364,7 @@ impl<A: App> Core<A> {
     /// Tells the app of `window`'s tooltip; returns whether it shows it.
     fn tell_tooltip(&mut self, window: WindowId, tip: Option<&TooltipInfo>) -> bool {
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         let taken = self.app.tooltip(window, tip, &mut cx);
         self.commands = cmds;
         for w in &mut self.wins {
@@ -394,7 +407,7 @@ impl<A: App> Core<A> {
 
     fn display_event(&mut self, ev: DisplayEvent) {
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         self.app.display(ev, &mut cx);
         self.commands = cmds;
         for w in &mut self.wins {
@@ -535,7 +548,7 @@ impl<A: App> Core<A> {
 
     fn request_close(&mut self, id: WindowId, backend: &mut dyn Backend) {
         let mut cmds = std::mem::take(&mut self.commands);
-        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy };
+        let mut cx = Ctx { commands: &mut cmds, next_window: &mut self.next_window, proxy: &self.proxy, only: None };
         let close = self.app.close_requested(id, &mut cx);
         self.commands = cmds;
         if close {

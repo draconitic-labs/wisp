@@ -202,6 +202,10 @@ pub struct Scratch {
     acc: Vec<f32>,
     polys: Vec<Vec<Point>>,
     strokes: Vec<Vec<Point>>,
+    /// An image's source columns for each device column, and its last two
+    /// source rows scaled to the device's width.
+    columns: Vec<(u32, u32, u32)>,
+    lines: [Vec<u32>; 2],
 }
 
 impl Target<'_> {
@@ -481,52 +485,55 @@ impl Target<'_> {
             }
             return;
         }
-        s.row.resize(b.w as usize, 0.0);
+        // Scaled across first, each source row once however many device rows
+        // it is part of, then down.
+        let (kx, ky) = if aligned { (1.0, 1.0) } else { (kx, ky) };
+        let Scratch { row, columns, lines, .. } = s;
+        columns.clear();
+        columns.extend((b.x..b.right()).map(|x| between((x as f32 + 0.5 - r.x) * kx - 0.5, sw)));
+        let mut held = [None; 2];
+        row.resize(b.w as usize, 0.0);
         for y in b.y..b.bottom() {
-            let row_cov = &mut s.row[..b.w as usize];
+            let row_cov = &mut row[..b.w as usize];
             row_cov.fill(0.0);
             rrect_row(&r, &radii, y, b.x, row_cov, 1.0);
-            let sy = (y as f32 + 0.5 - r.y) * ky - 0.5;
-            let srow = y - r.y as i32;
-            let start = y as usize * self.stride;
-            for x in b.x..b.right() {
-                let cov = row_cov[(x - b.x) as usize];
-                if cov <= 0.0 {
-                    continue;
+            let (y0, y1, fy) = between((y as f32 + 0.5 - r.y) * ky - 0.5, sh);
+            for y in [y0 as usize, y1 as usize] {
+                if held[y % 2].replace(y) != Some(y) {
+                    let from = &src[y * sw as usize..][..sw as usize];
+                    let line = &mut lines[y % 2];
+                    line.clear();
+                    line.extend(columns.iter().map(|&(x0, x1, fx)| mix(from[x0 as usize], from[x1 as usize], fx)));
                 }
-                let px = if aligned {
-                    let sx = (x - r.x as i32).clamp(0, sw - 1);
-                    src[(srow.clamp(0, sh - 1) * sw + sx) as usize]
-                } else {
-                    let sx = (x as f32 + 0.5 - r.x) * kx - 0.5;
-                    bilinear(src, sw, sh, sx, sy)
-                };
-                let a = ((cov * op as f32) + 0.5) as u32;
-                let d = &mut self.data[start + x as usize];
-                *d = blend_cov(*d, px, a.min(255));
+            }
+            let (top, bottom) = (&lines[y0 as usize % 2], &lines[y1 as usize % 2]);
+            let to = y as usize * self.stride + b.x as usize;
+            let out = &mut self.data[to..to + b.w as usize];
+            for (((d, &cov), &t), &u) in out.iter_mut().zip(&*row_cov).zip(top).zip(bottom) {
+                // `blend_cov` without its branches, for the compiler to do
+                // several pixels at once.
+                let a = ((cov * op as f32 + 0.5) as i32).min(255);
+                let p = mul8x4(mix(t, u, fy), a as u32);
+                let under = p.wrapping_add(mul8x4(*d, 255 - (p >> 24)));
+                *d = if p >> 24 == 0 { *d } else { under };
             }
         }
     }
 }
 
-fn bilinear(src: &[u32], w: i32, h: i32, x: f32, y: f32) -> u32 {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let (x0, y0) = (x as i32, y as i32);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let fx = ((x - x0 as f32) * 256.0) as u32;
-    let fy = ((y - y0 as f32) * 256.0) as u32;
-    let p = |xx: i32, yy: i32| src[(yy * w + xx) as usize];
-    let lerp = |a: u32, b: u32, t: u32| -> u32 {
-        // Per-channel a + (b - a) * t / 256 using two-channel arithmetic.
-        let t = t.min(256);
-        let rb = ((a & 0x00ff_00ff) * (256 - t) + (b & 0x00ff_00ff) * t) >> 8;
-        let ag = ((a >> 8) & 0x00ff_00ff) * (256 - t) + ((b >> 8) & 0x00ff_00ff) * t;
-        (rb & 0x00ff_00ff) | (ag & 0xff00_ff00)
-    };
-    let top = lerp(p(x0, y0), p(x1, y0), fx);
-    let bot = lerp(p(x0, y1), p(x1, y1), fx);
-    lerp(top, bot, fy)
+/// The two of `n` samples that `at` lies between, and how far along in 256ths.
+fn between(at: f32, n: i32) -> (u32, u32, u32) {
+    let at = at.clamp(0.0, (n - 1) as f32);
+    let i = at as i32;
+    (i as u32, (i + 1).min(n - 1) as u32, ((at - i as f32) * 256.0) as u32)
+}
+
+/// Each channel's `a + (b - a) * t / 256`, two channels at a time.
+#[inline(always)]
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let rb = ((a & 0x00ff_00ff) * (256 - t) + (b & 0x00ff_00ff) * t) >> 8;
+    let ag = ((a >> 8) & 0x00ff_00ff) * (256 - t) + ((b >> 8) & 0x00ff_00ff) * t;
+    (rb & 0x00ff_00ff) | (ag & 0xff00_ff00)
 }
 
 /// Fast erf approximation (Abramowitz–Stegun style, max error ~5e-4).
@@ -814,6 +821,56 @@ mod tests {
                 let inside = (3..8).contains(&x) && (2..2 + sh).contains(&y);
                 let expected = if inside { blend(0xff33_4455, src[((y - 2) * sw + x - 3) as usize]) } else { 0xff33_4455 };
                 assert_eq!(t.data[(y * w + x) as usize], expected, "pixel {x},{y}");
+            }
+        }
+    }
+
+    /// Every pixel of an image sampled by itself, as the definition of what
+    /// `draw_image` draws.
+    fn draw_image_by_pixel(t: &mut Target, src: &[u32], (sw, sh): (i32, i32), r: Rect, radii: Radii, opacity: f32) {
+        let b = r.round_out().intersect(&t.clip);
+        let op = (opacity * 255.0 + 0.5) as u32;
+        let mut row = vec![0.0; b.w as usize];
+        for y in b.y..b.bottom() {
+            row.fill(0.0);
+            rrect_row(&r, &radii.fit(r.w, r.h), y, b.x, &mut row, 1.0);
+            let (y0, y1, fy) = between((y as f32 + 0.5 - r.y) * (sh as f32 / r.h) - 0.5, sh);
+            for x in b.x..b.right() {
+                let (x0, x1, fx) = between((x as f32 + 0.5 - r.x) * (sw as f32 / r.w) - 0.5, sw);
+                let p = |x: u32, y: u32| src[(y as i32 * sw + x as i32) as usize];
+                let px = mix(mix(p(x0, y0), p(x1, y0), fx), mix(p(x0, y1), p(x1, y1), fx), fy);
+                let d = &mut t.data[(y * t.width + x) as usize];
+                *d = blend_cov(*d, px, ((row[(x - b.x) as usize] * op as f32 + 0.5) as u32).min(255));
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaled_image_is_the_same_as_pixel_by_pixel() {
+        let (w, h, sw, sh) = (61, 47, 23, 19);
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let src: Vec<u32> = (0..sw * sh).map(|_| Color::rgba(next() as u8, next() as u8, next() as u8, (next() as u8).saturating_mul(2)).premul()).collect();
+        let back: Vec<u32> = (0..w * h).map(|_| next() | 0xff00_0000).collect();
+        let mut s = Scratch::default();
+        for (r, radius) in [
+            (Rect::new(3.0, 2.0, 46.0, 38.0), 0.0),
+            (Rect::new(3.25, 2.5, 23.0, 19.0), 0.0),
+            (Rect::new(3.0, 2.0, 23.0, 19.0), 6.0),
+            (Rect::new(-9.7, -4.2, 88.3, 70.1), 12.0),
+            (Rect::new(20.4, 20.6, 7.3, 5.9), 2.0),
+        ] {
+            for opacity in [1.0, 0.7, 0.0] {
+                let (mut a, mut b) = (back.clone(), back.clone());
+                let (mut t, mut u) = (target(&mut a, w, h), target(&mut b, w, h));
+                t.clip = IRect::new(2, 3, 50, 40);
+                u.clip = t.clip;
+                t.draw_image(&src, sw, sh, r, Radii::all(radius), opacity, &mut s);
+                draw_image_by_pixel(&mut u, &src, (sw, sh), r, Radii::all(radius), opacity);
+                assert!(a == b, "{r:?} at {opacity}");
             }
         }
     }

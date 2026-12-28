@@ -397,7 +397,7 @@ impl Target<'_> {
         polys.clear();
         strokes.clear();
         path.flatten(scale, offset, 0.05, &mut polys);
-        // Closed subpaths already end on their first point (see `flatten`).
+        // Closed subpaths end on their first point (see `flatten`).
         super::path::stroke_polylines(&polys, width, false, cap, &mut strokes);
         self.fill_polys(&strokes, paint, s);
         s.polys = polys;
@@ -837,6 +837,49 @@ mod tests {
         let mut s = Scratch::default();
         t.fill_rrect(Rect::new(2.5, 2.0, 4.0, 4.0), Radii::ZERO, &Color::WHITE.into(), &mut s);
         assert!(alpha(&t, 2, 3).abs_diff(128) <= 1);
+    }
+
+    /// Strokes against the exact shape: every point within half the width
+    /// of the line, sampled 16 × 16 to the pixel.
+    #[test]
+    fn strokes_cover_what_lies_near_the_line() {
+        use crate::render::path::{LineCap, Path};
+        let c = Point::new(16.3, 15.8);
+        let mut arc = Path::new();
+        arc.arc(c, 11.0, 1.0, 4.4, true);
+        let mut zigzag = Path::new();
+        zigzag.move_to(4.0, 4.5).line_to(9.2, 25.0).line_to(13.1, 6.0).line_to(27.0, 6.8);
+        let cases = [(Path::circle(c, 11.0), 3.0), (arc, 3.0), (Path::circle(c, 11.0), 1.0), (zigzag, 2.0)];
+        let errors = cases.map(|(path, width)| {
+            let mut buf = Vec::new();
+            let mut t = target(&mut buf, 32, 32);
+            t.stroke_path(&path, 1.0, Point::ZERO, (width, LineCap::Round), &Paint::Solid(Color::WHITE), &mut Scratch::default());
+            let mut lines = Vec::new();
+            path.flatten(1.0, Point::ZERO, 0.001, &mut lines);
+            let near = |x: f32, y: f32| {
+                lines[0].windows(2).any(|s| {
+                    let (a, b) = (s[0], s[1]);
+                    let (dx, dy) = (b.x - a.x, b.y - a.y);
+                    let l = (dx * dx + dy * dy).max(1e-12);
+                    let u = (((x - a.x) * dx + (y - a.y) * dy) / l).clamp(0.0, 1.0);
+                    (x - a.x - u * dx).powi(2) + (y - a.y - u * dy).powi(2) <= width * width / 4.0
+                })
+            };
+            let (mut worst, mut sum) = (0.0f32, 0.0f32);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let hits = (0..256).filter(|i| near(x as f32 + (i % 16) as f32 / 16.0 + 1.0 / 32.0, y as f32 + (i / 16) as f32 / 16.0 + 1.0 / 32.0)).count();
+                    let e = ((t.data[y * 32 + x] >> 24) as f32 / 255.0 - hits as f32 / 256.0).abs();
+                    worst = worst.max(e);
+                    sum += e;
+                }
+            }
+            (worst, sum / 1024.0)
+        });
+        // The greatest and the mean error in a pixel's coverage; round ends
+        // and corners are polygons of few sides.
+        let most = [(0.05, 0.004), (0.1, 0.004), (0.05, 0.004), (0.12, 0.004)];
+        assert!(errors.iter().zip(most).all(|(e, m)| e.0 < m.0 && e.1 < m.1), "{errors:?}");
     }
 
     #[test]

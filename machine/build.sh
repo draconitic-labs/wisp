@@ -13,17 +13,20 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 linux=$(realpath "$1") program=$(realpath "$2") fonts=$(realpath "$3") out=$(realpath "$4")
 build=${BUILD:-$linux/build-wisp}
-mkdir -p "$build"
+mkdir -p "$build/fonts"
 
 # The whole file system: the program, as the kernel's init, and its fonts.
+# Copied first, since the kernel's list takes no spaces in a path.
+cp "$program" "$build/program"
+cp "$fonts"/* "$build/fonts/"
 {
     echo "dir /dev 0755 0 0"
     echo "nod /dev/console 0600 0 0 c 5 1"
     echo "dir /usr 0755 0 0"
     echo "dir /usr/share 0755 0 0"
     echo "dir /usr/share/fonts 0755 0 0"
-    echo "file /init $program 0755 0 0"
-    for f in "$fonts"/*; do echo "file /usr/share/fonts/$(basename "$f") $f 0644 0 0"; done
+    echo "file /init $build/program 0755 0 0"
+    for f in "$build/fonts"/*; do echo "file /usr/share/fonts/$(basename "$f") $f 0644 0 0"; done
 } >"$build/files.txt"
 
 if [ ! -e "$build/.config" ] || [ "$here/kernel.config" -nt "$build/.config" ]; then

@@ -262,7 +262,7 @@ About 2,000 of the roughly 43,000 lines are generated tables. Unsafe Rust is con
 - **Windows.** Testing included Wine 11 and GitHub's Windows Server 2025 runner. A [.NET UI Automation client](ci/uia.cs) reads and controls a running app.
 - **macOS.** The [CI test](ci/macos.sh) runs on Apple silicon with macOS 26. It posts input through Core Graphics and exercises windows, keys, dead keys, the clipboard, drag and drop in both directions, accessibility and the open and save panels.
 - **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch, and Firefox and WebKitGTK with a mouse.
-- **Bare screens.** Tests covered QEMU with a mouse, a keyboard, a multi-touch screen, and a program that was the whole machine, started from its kernel file and from a disk under UEFI, with as little as 48 MB of memory.
+- **Bare screens.** Tests covered QEMU with a mouse, a keyboard, a multi-touch screen, and a program that was the whole machine. [One check](ci/machine.py) starts that machine from a USB stick under UEFI, with its mouse and keyboard on a USB hub, and with as little as 48 MB of memory.
 
 Testing has yet to cover Safari on a Mac or an iPhone, a bare screen on real hardware, Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
 

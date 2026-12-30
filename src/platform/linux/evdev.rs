@@ -267,12 +267,16 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn open() -> Inputs {
-        let mut i = Inputs { devices: Vec::new(), watch: watch_dir(c"/dev/input").ok() };
+        let mut i = Inputs { devices: Vec::new(), watch: None };
         i.scan();
         i
     }
 
+    /// Take up new devices, and watch for more. `/dev/input` comes and goes
+    /// with its devices, so without it the watch is on `/dev`.
     fn scan(&mut self) {
+        let above = watch_dir(c"/dev").ok();
+        self.watch = watch_dir(c"/dev/input").ok().or(above);
         let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
         for e in dir.flatten() {
             let path = e.path();

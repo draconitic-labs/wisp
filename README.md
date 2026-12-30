@@ -258,7 +258,7 @@ About 2,000 of the roughly 43,000 lines are generated tables. Unsafe Rust is con
 
 ### Platform testing
 
-- **Linux.** Manual tests covered sway and X11 under Xvfb, Orca and pyatspi, IBus, a Wayland test input method and drag and drop with a GTK app. The counter also ran on KWin.
+- **Linux.** The automated tests run on x86-64 and ARM. Manual tests, on x86-64, covered sway and X11 under Xvfb, Orca and pyatspi, IBus, a Wayland test input method and drag and drop with a GTK app. The counter also ran on KWin.
 - **Windows.** Testing included Wine 11 and GitHub's Windows Server 2025 runner. A [.NET UI Automation client](ci/uia.cs) reads and controls a running app.
 - **macOS.** The [CI test](ci/macos.sh) runs on Apple silicon with macOS 26. It posts input through Core Graphics and exercises windows, keys, dead keys, the clipboard, drag and drop in both directions, accessibility and the open and save panels.
 - **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch, and Firefox and WebKitGTK with a mouse.

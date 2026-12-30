@@ -5,7 +5,7 @@
 //! timer, or a message from another thread arrives; nothing runs while the
 //! app is idle (no polling, no periodic ticks).
 
-use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
+use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
 use crate::platform::{Backend, Handle, OutputInfo, PlatformEvent, SurfaceRole, Usage, WindowOptions, Waker};
 use crate::render::Renderer;
@@ -42,6 +42,10 @@ pub trait App: Sized + 'static {
     fn theme(&self) -> Theme {
         Theme::light()
     }
+
+    /// Called once, before anything is drawn: put fonts that ship inside
+    /// the program in place of the system's ([`Fonts::embed`]).
+    fn fonts(&self, _fonts: &mut Fonts) {}
 
     /// Key presses no widget handled (application shortcuts).
     fn on_key(&mut self, _key: &KeyEvent, _window: WindowId) -> Option<Self::Message> {
@@ -242,8 +246,13 @@ pub(crate) struct Core<A: App> {
 }
 
 impl<A: App> Core<A> {
-    fn new(app: A, fonts: Fonts, waker: Waker) -> Self {
+    fn new(app: A, waker: Waker) -> Self {
         let theme = app.theme();
+        let mut fonts = Fonts::system();
+        app.fonts(&mut fonts);
+        if !fonts.has_fonts() {
+            eprintln!("wisp: no TrueType fonts found; text will be invisible (set WISP_FONT=/path/to/font.ttf)");
+        }
         Core {
             app,
             fonts,
@@ -804,7 +813,7 @@ pub fn run<A: App>(app: A, opts: WindowOptions) -> std::io::Result<()> {
 fn run_in_page<A: App>(app: A, first: Option<WindowOptions>) -> std::io::Result<()> {
     let mut backend = crate::platform::default_backend()?;
     let until_quit = first.is_none();
-    let mut core = Core::new(app, Fonts::system(), backend.waker());
+    let mut core = Core::new(app, backend.waker());
     core.init(first, backend.as_mut())?;
     let mut events = Vec::new();
     let mut done = false;
@@ -883,12 +892,8 @@ fn report(busy: Duration, step: Duration, slowest: Option<(Duration, &str, Strin
 /// The event loop. With a first window it ends when the last window closes;
 /// without one, only on [`Ctx::quit`].
 fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
-    let fonts = Fonts::system();
-    if !fonts.has_fonts() {
-        eprintln!("wisp: no TrueType fonts found; text will be invisible (set WISP_FONT=/path/to/font.ttf)");
-    }
     let until_quit = first.is_none();
-    let mut core = Core::new(app, fonts, backend.waker());
+    let mut core = Core::new(app, backend.waker());
     core.init(first, backend)?;
     let mut events = Vec::new();
     let mut woke = Instant::now();
@@ -940,7 +945,7 @@ pub struct Headless<A: App> {
 impl<A: App> Headless<A> {
     pub fn new(app: A, opts: WindowOptions, scale: f32) -> Self {
         let mut backend = crate::platform::headless::HeadlessBackend::new(scale);
-        let mut core = Core::new(app, Fonts::system(), Arc::new(|| {}));
+        let mut core = Core::new(app, Arc::new(|| {}));
         core.init(Some(opts), &mut backend).expect("headless window creation cannot fail");
         let mut h = Headless { core, backend };
         h.settle();
@@ -951,7 +956,7 @@ impl<A: App> Headless<A> {
     /// [`App::init`] or later).
     pub fn without_window(app: A, scale: f32) -> Self {
         let backend = crate::platform::headless::HeadlessBackend::new(scale);
-        let core = Core::new(app, Fonts::system(), Arc::new(|| {}));
+        let core = Core::new(app, Arc::new(|| {}));
         let mut h = Headless { core, backend };
         h.core.init(None, &mut h.backend).expect("headless init cannot fail");
         h.settle();
@@ -1031,12 +1036,13 @@ impl<A: App> Headless<A> {
     }
 
     /// Type text into the focused widget, one key event per character.
+    /// Types `s`; a line break presses Enter.
     pub fn type_text(&mut self, w: WindowId, s: &str) {
         for c in s.chars() {
-            self.key(w, KeyEvent { key: crate::event::Key::Char(c), text: Some(c.to_string()), mods: Default::default(), repeat: false });
+            let (key, text) = if c == '\n' { (Key::Enter, None) } else { (Key::Char(c), Some(c.to_string())) };
+            self.key(w, KeyEvent { key, text, mods: Default::default(), repeat: false });
         }
     }
-
     pub fn resize(&mut self, w: WindowId, size: Size) {
         let scale = self.backend.windows.values().next().map(|x| x.scale).unwrap_or(1.0);
         if let Some(h) = self.handle(w) {

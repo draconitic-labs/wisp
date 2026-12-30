@@ -22,8 +22,9 @@ const REST = '\u200b';
  * Starts `program` (an address, or a promise of a compiled module) in `into`.
  * `fonts` are addresses of font files; Inter and Noto Sans are found by name.
  * `files` maps paths to addresses the program can then read with std::fs.
+ * With `float` the first window has wisp's title bar too, and can be moved.
  */
-export async function run(program, { into = document.body, fonts = [], files = {}, env = {}, args, focus = into === document.body, onexit, title } = {}) {
+export async function run(program, { into = document.body, fonts = [], files = {}, env = {}, args, focus = into === document.body, float = false, onexit, title } = {}) {
   const disk = new Files();
   const load = async (url, path) => {
     const r = await fetch(url);
@@ -43,14 +44,15 @@ export async function run(program, { into = document.body, fonts = [], files = {
     ...Object.entries(files).map(([path, url]) => load(url, path)),
   ]);
 
-  const stage = new Stage(into, disk, { onexit, title });
+  const stage = new Stage(into, disk, { float, onexit, title });
   stage.program = await Program.start({ module, files: disk, env: { HOME: '/home/user', ...env }, args, host: stage });
   if (focus) stage.keys.focus({ preventScroll: true });
   return stage.program;
 }
 
 class Stage {
-  constructor(into, files, { onexit, title }) {
+  constructor(into, files, { float, onexit, title }) {
+    this.float = float;
     this.into = into;
     this.files = files;
     this.onexit = onexit;
@@ -84,8 +86,8 @@ class Stage {
       else if (k.value === '') this.front?.send(9, 3);
       k.value = REST;
     });
-    k.addEventListener('focus', () => this.front?.focus(true));
-    k.addEventListener('blur', () => this.front?.focus(false));
+    k.addEventListener('focus', () => { this.front?.focus(true); this.gestures(); });
+    k.addEventListener('blur', () => { this.front?.focus(false); this.gestures(); });
 
     this.sizes = new ResizeObserver(() => this.fill());
     this.sizes.observe(into);
@@ -100,7 +102,11 @@ class Stage {
 
   fill() {
     const [w, h] = this.size;
-    for (const x of this.windows) if (x.base || x.back) x.resize(w, h, devicePixelRatio, true);
+    for (const x of this.windows) {
+      if (x.base || x.back) { x.resize(w, h, devicePixelRatio, true); continue; }
+      x.resize(Math.min(x.size[0], w), Math.min(x.size[1], h));
+      this.place(x, Math.max(0, Math.min(x.x, w - x.size[0])), Math.max(0, Math.min(x.y, h - x.size[1])));
+    }
   }
 
   key(e) {
@@ -110,10 +116,17 @@ class Stage {
     if (this.front.key(e)) e.preventDefault();
   }
 
+  // In a page with more than the program on it, the wheel and a finger
+  // scroll the page until the program has been clicked.
+  get busy() { return this.into === document.body || document.activeElement === this.keys; }
+  takesWheel() { return this.busy; }
+  gestures() { for (const w of this.windows) w.canvas.style.touchAction = this.busy ? 'none' : 'pan-y'; }
+
   // What Program asks of its host.
   openWindow(w) {
     const [sw, sh] = this.size, c = w.canvas, o = w.options;
-    w.base = !this.windows.length;
+    w.main = !this.windows.length;
+    w.base = w.main && !this.float;
     this.windows.push(w);
     Object.assign(c.style, { position: 'absolute', display: 'block', outline: 0, left: 0, top: 0 });
     this.into.append(c);
@@ -125,17 +138,20 @@ class Stage {
       this.place(w, Math.round((sw - width) / 2), Math.round((sh - height) / 2));
       w.resize(width, height);
     }
-    c.addEventListener('pointerdown', (e) => { w.pressed = e; this.raise(w); }, true);
+    // A finger may turn out to be scrolling the page (then it never lifts here).
+    c.addEventListener('pointerdown', (e) => { w.pressed = e; if (this.busy || e.pointerType !== 'touch') this.raise(w); }, true);
+    c.addEventListener('pointerup', () => this.raise(w), true);
     // The canvas would take the keyboard from the hidden field.
     c.addEventListener('mousedown', (e) => e.preventDefault());
     this.raise(w, document.activeElement === this.keys);
+    this.gestures();
   }
   closeWindow(w) {
     w.canvas.remove();
     this.windows = this.windows.filter((x) => x !== w);
     if (this.front === w) { this.front = null; if (this.windows.length) this.raise(this.windows.at(-1)); }
   }
-  windowTitle(w) { if (w.base) this.ontitle?.(w.title); }
+  windowTitle(w) { if (w.main) this.ontitle?.(w.title); }
   exited(code) { this.keys.remove(); this.sizes.disconnect(); this.onexit?.(code); }
   place(w, x, y) { w.x = x; w.y = y; w.canvas.style.left = x + 'px'; w.canvas.style.top = y + 'px'; }
   raise(w, focus = true) {

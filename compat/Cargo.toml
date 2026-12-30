@@ -1,0 +1,14 @@
+# The crate is `wisp-gui`; `wisp` on crates.io is someone else's. This keeps
+# apps working that name this repository's package `wisp`:
+#   wisp = { git = "https://github.com/draconitic-labs/wisp" }
+[package]
+name = "wisp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+wisp_gui = { package = "wisp-gui", path = ".." }
+
+[workspace]

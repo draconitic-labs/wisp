@@ -1,17 +1,34 @@
 [package]
-name = "wisp"
+name = "wisp-gui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A native desktop app framework in pure Rust with zero dependencies: its own windowing, renderer, text engine and widgets."
+description = "Apps for Linux, Windows, macOS, the web and bare screens, with zero dependencies: its own windowing, renderer, text engine and widgets."
 license = "MIT"
+repository = "https://github.com/draconitic-labs/wisp"
+homepage = "https://draconitic.com/wisp/"
 readme = "README.md"
-keywords = ["gui", "desktop", "native", "wayland", "x11"]
-categories = ["gui"]
+keywords = ["gui", "desktop", "ui", "embedded", "wasm"]
+categories = ["gui", "embedded", "wasm"]
+exclude = ["/.github", "/ci", "/compat", "/tools", "/web/examples", "/web/demo.html", "/web/bundle.py", "/docs/*.png"]
+
+[lib]
+name = "wisp"
+
+[[bin]]
+name = "cargo-wisp"
+
+[[example]]
+name = "starter"
+path = "template/src/main.rs"
+test = true
 
 # Deliberately empty. Every piece (Wayland and X11 wire protocols, rasterizer,
 # TrueType parser, PNG codec, layout, widgets, D-Bus) is written in this crate.
 [dependencies]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "wasm32-wasip1"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

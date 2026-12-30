@@ -64,6 +64,7 @@ export class WispWindow {
     on('pointerleave', null, () => this.send(8));
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('wheel', (e) => {
+      if (this.program.host.takesWheel?.(this) === false) return;
       e.preventDefault();
       const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1;
       const [x, y] = this.spot(e);
@@ -92,7 +93,8 @@ export class WispWindow {
  * A running program. `host` may have `openWindow(window)`, `closeWindow(window)`,
  * `windowReady(window)` (its first pixels are there), `windowTitle(window)`,
  * `windowRequest(window, what)` ('move', 'minimize', 'maximize', 'close' or an
- * edge such as 'se'), `textField(window, field | null)` and `exited(code)`.
+ * edge such as 'se'), `textField(window, field | null)`, `exited(code)`, and
+ * `takesWheel(window)` (false leaves the wheel to the page).
  */
 export class Program {
   constructor(host) {

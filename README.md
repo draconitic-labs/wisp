@@ -1,16 +1,27 @@
 # wisp
 
-A native desktop app framework in pure Rust, built from scratch with **zero
-dependencies**. It is an alternative to Electron and Tauri that ships no
-browser engine and no WebView, and it runs on Linux, Windows and macOS. Its
-pieces are a windowing layer for each platform (the Wayland and X11 wire
-protocols spoken directly, Win32, and AppKit through the Objective-C
-runtime), a software renderer, a text engine with OpenType shaping and
-bidirectional text, PNG and zlib codecs, a flex layout engine, a widget set,
-screen-reader bridges, and a D-Bus client for desktop integration on
-Linux.
+Apps for Linux, Windows, macOS, web pages and screens with no desktop at all,
+from one Rust crate that depends on nothing.
+
+```text
+$ cargo tree
+hello v0.1.0
+└── wisp-gui v0.1.0
+```
 
 ![The widget gallery](docs/gallery-light.png)
+
+wisp has its own windowing for each system (the Wayland and X11 protocols
+spoken directly, Win32, AppKit), its own renderer, text engine, layout,
+widgets, image codecs and screen-reader support. There is no browser engine in
+it, no C library beside the system's own, and nothing to fetch when you build.
+
+```sh
+cargo install --git https://github.com/draconitic-labs/wisp
+cargo wisp new hello && cd hello
+cargo run          # a window
+cargo wisp web     # the same app in a browser
+```
 
 ```rust,no_run
 use wisp::prelude::*;
@@ -87,6 +98,18 @@ timings and the number of pixels redrawn, so you can check them yourself.
   windows, HiDPI (integer and fractional scaling), server-side decorations
   where offered, a built-in client-side title bar and frame where not,
   interactive move and resize, minimize and maximize, and cursor shapes.
+- **Web pages**: the same program compiled for `wasm32-wasip1` draws each
+  window on a canvas, with the keyboard, input methods, touch, the clipboard
+  and dropped files. The JavaScript beside it (`web/`) is a few hundred lines
+  written here, with no wasm-bindgen.
+- **Bare screens**: on Linux with no display server, wisp shows its pixels
+  through the kernel (KMS) and reads keyboards, mice, touchpads and
+  touchscreens itself (evdev). The first window fills the screen, others float
+  over it. It can be the only program running: `machine/` builds one file
+  that holds a Linux kernel and a wisp program, and starts from a PC's
+  firmware.
+- **Touchscreens** under Wayland, in web pages and on bare screens: taps,
+  scrolling that keeps its momentum, and dragging.
 - **Desktop-shell surfaces** on Wayland, for panels, docks, wallpapers,
   notifications and lock screens: layer surfaces (`zwlr_layer_shell_v1`:
   layer, anchors, exclusive zone, margins, keyboard focus, output) and
@@ -170,56 +193,19 @@ message and `view` describes the UI for the current state. `view` runs only
 after a message. Hover, focus, caret blinking and scrolling repaint without
 calling it.
 
-Effects go through `Ctx`:
-
-```rust,no_run
-# use wisp::prelude::*;
-# use std::time::Duration;
-# #[derive(Clone)] enum Msg { Tick, Loaded(String) }
-# fn effects(cx: &mut Ctx<Msg>) {
-cx.after(Duration::from_secs(1), Msg::Tick);                       // timer
-cx.spawn(|| Msg::Loaded(std::fs::read_to_string("notes.txt").unwrap_or_default())); // background task
-let proxy = cx.proxy();                                            // send from any thread
-std::thread::spawn(move || proxy.send(Msg::Tick));
-let about = cx.open_window(WindowOptions::new("About").size(300.0, 200.0));
-cx.set_clipboard("copied");
-# let _ = about;
-# }
-```
-
-Custom drawing uses the same painter as the widgets:
-
-```rust,no_run
-# use wisp::prelude::*;
-# use std::rc::Rc;
-use wisp::render::path::Path;
-# fn f<M: 'static>() -> Element<M> {
-let mut star = Path::new();
-star.move_to(50.0, 0.0).line_to(80.0, 100.0).line_to(0.0, 38.0).line_to(100.0, 38.0).line_to(20.0, 100.0).close();
-let star = Rc::new(star);
-canvas(move |cx, _size| cx.painter.path(&star, None, Color::hex(0xf5b400))).size_px(100.0, 100.0)
-# }
-```
-
-Apps are testable without a display:
-
-```rust,no_run
-# use wisp::prelude::*;
-# struct MyApp; #[derive(Clone)] enum Msg {}
-# impl App for MyApp { type Message = Msg; fn update(&mut self, _: Msg, _: &mut Ctx<Msg>) {} fn view(&self, _: WindowId) -> Element<Msg> { text("").into() } }
-let mut h = Headless::new(MyApp, WindowOptions::new("test").size(300.0, 200.0), 1.0);
-h.click(WindowId::MAIN, Point::new(50.0, 30.0));
-h.type_text(WindowId::MAIN, "hello");
-h.save_png(WindowId::MAIN, "snapshot.png").unwrap();
-```
+The [guide](docs/guide.md) goes on from here: layout, background work, more
+windows, themes and fonts, drawing, dialogs, tests, shipping, the web, and
+devices with no desktop.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
-| `WISP_BACKEND=wayland\|x11` | Linux: force a backend (default: Wayland if available, then X11) |
+| `WISP_BACKEND=wayland\|x11\|kms` | Linux: force a backend (default: Wayland if available, then X11, then the bare screen) |
 | `WISP_CSD=1` | Linux: draw wisp's own title bar even where the compositor offers decorations |
-| `WISP_SCALE=1.5` | X11: scale factor (default: from `Xft.dpi`) |
+| `WISP_SCALE=1.5` | X11 and bare screen: scale factor (default: from `Xft.dpi`, or the monitor's size) |
+| `WISP_OUTPUT=HDMI-A-1` | Bare screen: which monitor (default: the first one connected) |
+| `WISP_KEYMAP=/path/us.xkb` | Bare screen: keyboard layout, as `xkbcomp` writes it (default: US) |
 | `WISP_FONT=/path/font.ttf` | Main UI font |
 | `WISP_FONT_FAMILY="Noto Sans"` | UI font family, found by file name (`NotoSans-Regular.ttf`, `-Medium`, `-SemiBold`, `-Bold`) |
 | `WISP_MONO_FAMILY=Hack` | Monospace family, found the same way |
@@ -236,11 +222,19 @@ src/
   text/             font files (ttf.rs, cff.rs, var.rs, colr.rs, bitmap.rs), OpenType layout and shaping
                     (ot.rs, shape.rs, indic.rs), Unicode (unicode*.rs, bidi.rs, segment.rs), layout.rs
   image/            DEFLATE/zlib, PNG
-  platform/         Backend trait, headless backend
-    linux/          wayland.rs, x11.rs, dbus.rs, atspi.rs, ibus.rs, dnd.rs, keys.rs (XKB), cursor.rs, sys.rs
+  platform/         Backend trait, headless backend, touch.rs (fingers as a pointer)
+    linux/          wayland.rs, x11.rs, dbus.rs, atspi.rs, ibus.rs, dnd.rs, keys.rs (XKB), cursor.rs, sys.rs;
+                    kms.rs, drm.rs and evdev.rs (the bare screen)
+    web/            mod.rs (a page)
     windows/        mod.rs (Win32, IMM), dnd.rs (OLE), uia.rs (UI Automation), com.rs, sys.rs
     macos/          mod.rs (AppKit), dnd.rs, access.rs (NSAccessibility), objc.rs (the runtime)
-  desktop.rs        notifications, file dialogs, URIs; desktop/{linux,windows,macos}.rs
+  desktop.rs        notifications, file dialogs, URIs; desktop/{linux,windows,macos,web}.rs
+  bin/              cargo-wisp.rs (`cargo wisp`)
+web/                the JavaScript around a program in a page
+machine/            a kernel configuration and a script: one bootable file from one program
+template/           what `cargo wisp new` writes
+fonts/              the fonts `cargo wisp web` puts beside a program
+compat/             this crate under the package name `wisp`, for apps that use it by git URL
 ci/                 the checks GitHub's Windows and macOS runners run against the real backends
 tools/              gen_unicode.py, which writes text/unicode_data.rs from the Unicode data files
 ```
@@ -266,6 +260,10 @@ wisp is young. How far each platform has been checked:
   input posted through Core Graphics: windows, keys and dead keys, the
   clipboard, drags in and out, a screen-reader client through the
   accessibility API, and the open and save panels (`ci/macos.sh`).
+- **Web pages** in Chrome, with a mouse, a keyboard and emulated touch.
+  Firefox and Safari have not been tried.
+- **Bare screens** in QEMU: a mouse, a keyboard, a multi-touch screen, and a
+  program that is the whole machine. Not yet on real hardware.
 - Nobody has used wisp yet with Narrator, NVDA or VoiceOver, or with a
   real input method on Windows or macOS. Intel Macs and Windows on Arm
   have not been tried.
@@ -297,6 +295,12 @@ The following are not done yet:
   portal backend and a freedesktop notification server have been tried.
 - **Rendering** is on the CPU. That is quick for application UIs, but it is
   not meant for full-screen 4K animation.
+- **Web pages**: screen readers see nothing of a page's app yet, one image
+  a window. No file dialogs or notifications, and `Ctx::spawn` runs between
+  frames, since a page has no threads.
+- **Bare screens**: one monitor, 64-bit Linux, no input methods, no screen
+  reader, and no lock on the display when another program wants it (virtual
+  terminals are not switched).
 - **X11**: core cursor font, no MIT-SHM, and clipboard and drag transfers
   over ~256 KB (INCR) are not supported. Frames are paced by a 60 Hz timer.
 - **Wayland**: no `xdg_popup` or subsurfaces (overlays draw inside the

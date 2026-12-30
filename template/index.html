@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>html, body { height: 100%; margin: 0 }</style>
+<script type="module">
+  import { run } from './page.js';
+  const fonts = ['Inter-Regular.ttf', 'Inter-Medium.ttf', 'Inter-SemiBold.ttf', 'Inter-Bold.ttf', 'NotoSansMono-Regular.ttf'];
+  run('app.wasm', { fonts, title: (text) => (document.title = text) });
+</script>
+</html>

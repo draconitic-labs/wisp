@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wisp = { path = "../.." }
+wisp = { package = "wisp-gui", path = "../.." }
 
 [workspace]
 

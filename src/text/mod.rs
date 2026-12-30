@@ -524,6 +524,33 @@ impl Fonts {
         id
     }
 
+    /// Give a family a face that ships inside the program, so it looks the
+    /// same everywhere and needs no installed font:
+    ///
+    /// ```no_run
+    /// # use wisp::text::{FamilyId, Fonts, Weight};
+    /// # fn fonts(fonts: &mut Fonts) {
+    /// # const REGULAR: &[u8] = &[]; const BOLD: &[u8] = &[];
+    /// // const REGULAR: &[u8] = include_bytes!("Inter-Regular.ttf");
+    /// fonts.embed(FamilyId::SANS, Weight::Regular, REGULAR).unwrap();
+    /// fonts.embed(FamilyId::SANS, Weight::Bold, BOLD).unwrap();
+    /// # }
+    /// ```
+    ///
+    /// The regular face goes first: it replaces the family's other weights
+    /// too, and weights without a face of their own fall back to it.
+    pub fn embed(&mut self, family: FamilyId, weight: Weight, font: &'static [u8]) -> Result<(), FontError> {
+        let id = self.add_face(Font::from_bytes(font, 0)?);
+        let faces = &mut self.families[family.0 as usize].faces;
+        match weight {
+            Weight::Regular => *faces = [Some(id), None, None, None],
+            Weight::Medium => faces[1] = Some(id),
+            Weight::SemiBold => faces[2] = Some(id),
+            Weight::Bold => faces[3] = Some(id),
+        }
+        Ok(())
+    }
+
     /// Register a family from font bytes (e.g. `include_bytes!`), so an app
     /// renders identically everywhere. Missing weights fall back to regular.
     pub fn add_family(&mut self, regular: Font, bold: Option<Font>) -> FamilyId {

@@ -52,33 +52,16 @@ export class WispWindow {
   listen() {
     const c = this.canvas;
     c.style.touchAction = 'none';
-    c.addEventListener('pointermove', (e) => {
-      if (e.pointerType === 'touch' && this.finger) return this.dragFinger(e);
-      const [x, y] = this.spot(e);
-      this.send(4, x, y, mods(e));
-    });
-    c.addEventListener('pointerdown', (e) => {
-      const [x, y] = this.spot(e);
-      if (e.pointerType === 'touch') { this.finger = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, at: [x, y] }; c.setPointerCapture(e.pointerId); return; }
-      c.setPointerCapture(e.pointerId);
-      this.send(4, x, y, mods(e));
-      this.send(5, x, y, mods(e), e.button);
-    });
-    c.addEventListener('pointerup', (e) => {
-      const [x, y] = this.spot(e);
-      const f = this.finger;
-      if (e.pointerType === 'touch' && f) {
-        this.finger = null;
-        if (f.scrolled) return;
-        if (!f.held) { this.send(4, ...f.at, 0); this.send(5, ...f.at, 0, 0); }
-        this.send(6, x, y, 0, 0);
-        this.send(8);
-        return;
-      }
-      this.send(6, x, y, mods(e), e.button);
-    });
-    c.addEventListener('pointercancel', () => { this.finger = null; this.send(8); });
-    c.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') this.send(8); });
+    // wisp makes a pointer of the fingers itself: taps, scrolling, drags.
+    const finger = (kind) => (e) => { const [x, y] = this.spot(e); this.send(kind, x, y, e.pointerId); };
+    const mouse = (kind) => (e) => { const [x, y] = this.spot(e); this.send(kind, x, y, mods(e), Math.max(e.button, 0)); };
+    const on = (type, touch, other) => c.addEventListener(type, (e) => (e.pointerType === 'touch' ? touch : other)?.(e));
+    on('pointerdown', finger(21), (e) => { mouse(4)(e); mouse(5)(e); });
+    c.addEventListener('pointerdown', (e) => c.setPointerCapture(e.pointerId));
+    on('pointermove', finger(22), mouse(4));
+    on('pointerup', finger(23), mouse(6));
+    on('pointercancel', finger(24), () => this.send(8));
+    on('pointerleave', null, () => this.send(8));
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -86,20 +69,6 @@ export class WispWindow {
       const [x, y] = this.spot(e);
       this.send(7, e.deltaX * k, e.deltaY * k, mods(e), Math.max(0, Math.round(x)) + Math.max(0, Math.round(y)) * 65536);
     }, { passive: false });
-  }
-  /** A finger presses when it lifts without moving, and scrolls when it moves up or down; sideways it drags. */
-  dragFinger(e) {
-    const f = this.finger;
-    if (e.pointerId !== f.id) return;
-    const [x, y] = this.spot(e);
-    if (!f.held && !f.scrolled && Math.hypot(e.clientX - f.sx, e.clientY - f.sy) > 8) {
-      if (Math.abs(e.clientY - f.sy) > Math.abs(e.clientX - f.sx) && !this.dragsVertically) f.scrolled = true;
-      else { f.held = true; this.send(4, ...f.at, 0); this.send(5, ...f.at, 0, 0); }
-    }
-    if (f.scrolled) {
-      this.send(7, f.x - e.clientX, f.y - e.clientY, 0, Math.max(0, Math.round(f.at[0])) + Math.max(0, Math.round(f.at[1])) * 65536);
-      f.x = e.clientX; f.y = e.clientY;
-    } else if (f.held) this.send(4, x, y, 0);
   }
   /** True when the program may use this key (so the page should not). */
   key(e) {
@@ -199,6 +168,7 @@ export class Program {
         win(id)?.present(w, h, new Uint8ClampedArray(m, pixels, w * h * 4), new Int32Array(m, rects, count * 4));
       },
       request_frame: (id) => requestAnimationFrame(() => { if (win(id)) this.send(2, id); }),
+      open_uri: (ptr, len) => { const u = this.text(ptr, len); if (/^(https?|mailto):/i.test(u)) open(u, '_blank', 'noopener'); },
       wake: () => this.soon(0),
       clipboard_set: (ptr, len) => { const t = this.text(ptr, len); this.host.clipboard?.(t); navigator.clipboard?.writeText(t).catch(() => {}); },
       text_field: (id, on, x, y, w, h, flags) => { const v = win(id); if (v) this.host.textField?.(v, on ? { x, y, w, h, password: !!(flags & 1), lines: !!(flags & 2) } : null); },

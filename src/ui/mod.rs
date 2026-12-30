@@ -547,7 +547,7 @@ impl<M> EventCx<'_, M> {
     }
     /// The clipboard's text to insert here. `None`: there is none, or the
     /// application that has it is slow; the focused widget then gets the
-    /// text as [`ImeEvent::Commit`](crate::event::ImeEvent::Commit).
+    /// text as [`ImeEvent::Commit`].
     pub fn clipboard_paste(&mut self) -> Option<String> {
         self.clipboard.paste()
     }

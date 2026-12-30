@@ -42,7 +42,9 @@ struct Todo {
 }
 
 fn store() -> PathBuf {
-    std::env::temp_dir().join("wisp-todo.txt")
+    // A web page has no temporary folder of its own, but any path will do.
+    let dir = if cfg!(target_os = "wasi") { "/tmp".into() } else { std::env::temp_dir() };
+    dir.join("wisp-todo.txt")
 }
 
 fn load() -> Vec<(bool, String)> {

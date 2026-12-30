@@ -1,9 +1,9 @@
 //! WebAssembly backend: wisp in a web page.
 //!
-//! The program is a `wasm32-wasip1` library. WASI gives it a clock, an
-//! environment and files (fonts are found in the same folders as anywhere);
-//! the page gives it windows. Both are plain imports, so a few hundred lines
-//! of JavaScript are the whole host (`web/wisp.js`).
+//! The program is an ordinary one built for `wasm32-wasip1`. WASI gives it a
+//! clock, an environment and files (fonts are found in the same folders as
+//! anywhere); the page gives it windows. Both are plain imports, so a few
+//! hundred lines of JavaScript are the whole host (`web/`).
 //!
 //! A page cannot wait inside a call, so the loop is turned inside out:
 //! [`run`](crate::run) sets the app up and returns, and the page calls
@@ -11,6 +11,7 @@
 //! Every window is a rectangle of straight RGBA pixels the page puts on a
 //! canvas; only what changed is converted and handed over.
 
+use super::touch::{Phase, Touch};
 use super::{Anchor, Backend, Handle, KeyboardMode, Layer, OutputInfo, PlatformEvent, SurfaceRole, Waker, WindowOptions};
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, Modifiers, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
@@ -20,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(wasm_import_module = "wisp")]
 unsafe extern "C" {
@@ -60,24 +61,17 @@ struct Shared {
     clipboard: String,
     /// What the page passes to the next call.
     text: Vec<u8>,
-    clicks: Clicks,
+    touch: Touch,
+    /// The window the fingers are on.
+    touched: Handle,
+    /// Windows wisp draws the title bar and frame of.
+    framed: Vec<Handle>,
 }
 
-/// Counts clicks at one place, as the other backends do.
-#[derive(Default)]
-struct Clicks {
-    at: f64,
-    pos: Point,
-    button: u32,
-    count: u8,
-}
-
-impl Clicks {
-    fn press(&mut self, now: f64, pos: Point, button: u32) -> u8 {
-        let near = (pos.x - self.pos.x).abs() <= 5.0 && (pos.y - self.pos.y).abs() <= 5.0;
-        self.count = if near && button == self.button && now - self.at < 400.0 { self.count.saturating_add(1) } else { 1 };
-        (self.at, self.pos, self.button) = (now, pos, button);
-        self.count
+impl Shared {
+    fn fingers(&mut self, out: Vec<(PointerKind, Point)>) {
+        let w = self.touched;
+        self.events.extend(out.into_iter().map(|(kind, pos)| PlatformEvent::Pointer(w, PointerEvent { kind, pos, mods: Modifiers::default(), clicks: 1 })));
     }
 }
 
@@ -143,6 +137,8 @@ pub extern "C" fn wisp_text(len: usize) -> *mut u8 {
 /// | 18 | drag left | |
 /// | 19 | dropped; paths or text passed | x, y, 0 or 1 |
 /// | 20 | drag out ended | 0 or 1 |
+/// | 21, 22, 23, 24 | finger down, moved, up, taken away | x, y, its id |
+/// | 25 | whether wisp draws a title bar and frame | 0 or 1 |
 #[unsafe(no_mangle)]
 pub extern "C" fn wisp_event(kind: u32, id: u32, a: f64, b: f64, c: f64, d: f64) {
     SHARED.with(|s| {
@@ -150,23 +146,20 @@ pub extern "C" fn wisp_event(kind: u32, id: u32, a: f64, b: f64, c: f64, d: f64)
         let w = id as Handle;
         let pos = Point::new(a as f32, b as f32);
         let text = |s: &mut Shared| String::from_utf8_lossy(&std::mem::take(&mut s.text)).into_owned();
-        let pointer = |kind, pos, mods: f64, clicks| PlatformEvent::Pointer(w, PointerEvent { kind, pos, mods: modifiers(mods as u32), clicks });
+        let pointer = |kind, pos, mods: f64| PlatformEvent::Pointer(w, PointerEvent { kind, pos, mods: modifiers(mods as u32), clicks: 1 });
         let ev = match kind {
             0 => PlatformEvent::Configure { window: w, size: Size::new(a as f32, b as f32), scale: c as f32, maximized: d != 0.0 },
             1 => PlatformEvent::CloseRequested(w),
             2 => PlatformEvent::Frame(w),
             3 => PlatformEvent::Expose(w),
-            4 => pointer(PointerKind::Move, pos, c, s.clicks.count.max(1)),
-            5 => {
-                let n = s.clicks.press(now_ms(), pos, d as u32);
-                pointer(PointerKind::Down(button(d as u32)), pos, c, n)
-            }
-            6 => pointer(PointerKind::Up(button(d as u32)), pos, c, s.clicks.count.max(1)),
+            4 => pointer(PointerKind::Move, pos, c),
+            5 => pointer(PointerKind::Down(button(d as u32)), pos, c),
+            6 => pointer(PointerKind::Up(button(d as u32)), pos, c),
             7 => {
                 let at = Point::new((d % 65536.0) as f32, (d / 65536.0).floor() as f32);
-                pointer(PointerKind::Wheel { dx: a as f32, dy: b as f32 }, at, c, 1)
+                pointer(PointerKind::Wheel { dx: a as f32, dy: b as f32 }, at, c)
             }
-            8 => pointer(PointerKind::Leave, Point::new(-1.0, -1.0), 0.0, 1),
+            8 => pointer(PointerKind::Leave, Point::new(-1.0, -1.0), 0.0),
             9 => {
                 let t = text(&mut s);
                 let key = match a as u32 {
@@ -198,6 +191,22 @@ pub extern "C" fn wisp_event(kind: u32, id: u32, a: f64, b: f64, c: f64, d: f64)
                 PlatformEvent::Drop(w, pos, if c == 0.0 { DragData::Text(t) } else { DragData::Files(t.lines().map(Into::into).collect()) })
             }
             20 => PlatformEvent::DragEnded(w, a != 0.0),
+            21..=24 => {
+                let phase = [Phase::Down, Phase::Move, Phase::Up, Phase::Cancel][kind as usize - 21];
+                if phase == Phase::Down && s.touch.is_idle() {
+                    s.touched = w;
+                }
+                let mut out = Vec::new();
+                s.touch.event(c as i64, phase, pos, Instant::now(), &mut out);
+                return s.fingers(out);
+            }
+            25 => {
+                s.framed.retain(|x| *x != w);
+                if a != 0.0 {
+                    s.framed.push(w);
+                }
+                return;
+            }
             _ => return,
         };
         s.events.push(ev);
@@ -212,8 +221,14 @@ pub extern "C" fn wisp_turn() -> f64 {
     if let Some(job) = job {
         job();
     }
+    let mut next = SHARED.with(|s| {
+        let mut s = s.borrow_mut();
+        let (now, mut out) = (Instant::now(), Vec::new());
+        s.touch.tick(now, &mut out);
+        s.fingers(out);
+        s.touch.deadline().map(|d| d.saturating_duration_since(now))
+    });
     let mut turns = TURNS.with(|t| std::mem::take(&mut *t.borrow_mut()));
-    let mut next: Option<Duration> = None;
     for turn in &mut turns {
         if let Some(d) = turn() {
             next = Some(next.map_or(d, |n| n.min(d)));
@@ -229,11 +244,6 @@ pub extern "C" fn wisp_turn() -> f64 {
         return 0.0;
     }
     next.map_or(-1.0, |d| (d.as_secs_f64() * 1e3).ceil())
-}
-
-fn now_ms() -> f64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
 }
 
 fn modifiers(m: u32) -> Modifiers {
@@ -433,8 +443,8 @@ impl Backend for WebBackend {
         // SAFETY: takes numbers.
         unsafe { window_request(w as u32, n) };
     }
-    fn needs_client_decorations(&self, _w: Handle) -> bool {
-        false
+    fn needs_client_decorations(&self, w: Handle) -> bool {
+        SHARED.with(|s| s.borrow().framed.contains(&w))
     }
     fn can_present(&self, w: Handle) -> bool {
         self.windows.contains_key(&w)

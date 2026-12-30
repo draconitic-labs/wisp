@@ -2,7 +2,6 @@
 
 pub mod app;
 pub mod color;
-#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod desktop;
 pub mod event;
 pub mod ext;

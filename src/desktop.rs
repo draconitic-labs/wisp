@@ -10,7 +10,8 @@
 //! open and save panels, Launch Services, and AppleScript's `display
 //! notification` (an app's own notifications need it bundled and signed).
 //! A file dialog called off the main thread on macOS needs the app's event
-//! loop running there, which shows it.
+//! loop running there, which shows it. In a web page only links open; the
+//! rest are errors.
 //!
 //! Every function blocks while it talks to the desktop, and file dialogs
 //! block until the user answers. Call them from a background task:
@@ -38,12 +39,17 @@ pub use windows::{notify, open_uri, reveal};
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{notify, open_uri, reveal};
+#[cfg(target_os = "wasi")]
+mod web;
+#[cfg(target_os = "wasi")]
+pub use web::{notify, open_uri, reveal};
 
 use std::path::PathBuf;
 
 /// A native open/save dialog: the desktop's file-chooser portal on Linux,
 /// the Common Item Dialog on Windows, AppKit's panels on macOS.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(target_os = "wasi", allow(dead_code))]
 pub struct FileDialog {
     title: String,
     accept_label: Option<String>,

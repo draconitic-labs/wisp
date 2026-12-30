@@ -2,15 +2,15 @@
 # Run the probe (ci/probe) against wisp's macOS backend and check, from its
 # log, that real input reached the app as the events it should be. Then run
 # the form app and inspect it from another process through the
-# accessibility API, as a screen reader would (ci/probe/src/bin/ax.rs), and
+# accessibility API, as a screen reader would (ci/probe/examples/ax.rs), and
 # check wisp::desktop's panels, notifications and opening of files and links
-# (ci/probe/src/bin/desk.rs).
+# (ci/probe/examples/desk.rs).
 # Output: probe.log, form.log, ax.log, desk.log and screenshots in shots/.
 set -u
 mkdir -p shots
 export WISP_PROBE_SHOTS="$PWD/shots"
-cargo build --manifest-path ci/probe/Cargo.toml || exit 1
-bin="${CARGO_TARGET_DIR:-ci/probe/target}/debug"
+cargo build --manifest-path ci/probe/Cargo.toml --examples || exit 1
+bin="${CARGO_TARGET_DIR:-ci/probe/target}/debug/examples"
 "$bin/probe" > probe.log 2>&1 &
 pid=$!
 # macOS has no timeout(1): give the probe 90 seconds.

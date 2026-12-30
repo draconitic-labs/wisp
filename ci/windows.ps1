@@ -1,15 +1,15 @@
 # Check wisp on Windows for CI, as ci/macos.sh does on macOS: start the form
-# app (ci/probe/src/bin/form.rs) and inspect it through .NET's UI Automation
+# app (ci/probe/examples/form.rs) and inspect it through .NET's UI Automation
 # client, as a screen reader would (ci/uia.cs). Run with Windows PowerShell.
 # Output: uia.log and form.log.
 
 $ErrorActionPreference = "Stop"
-cargo build --manifest-path ci/probe/Cargo.toml --bin form
+cargo build --manifest-path ci/probe/Cargo.toml --example form
 if ($LASTEXITCODE) { exit 1 }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "ci/probe/target" }
 
 Add-Type -Path ci/uia.cs -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -IgnoreWarnings
-$form = Start-Process -FilePath "$target/debug/form.exe" -PassThru -RedirectStandardOutput form.log -RedirectStandardError form-err.log
+$form = Start-Process -FilePath "$target/debug/examples/form.exe" -PassThru -RedirectStandardOutput form.log -RedirectStandardError form-err.log
 Start-Sleep -Seconds 3
 try {
     $failed = [WispUia]::Run($form.Id)

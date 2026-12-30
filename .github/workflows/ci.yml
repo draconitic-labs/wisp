@@ -40,8 +40,10 @@ jobs:
       - name: The package under its first name
         run: cargo check --manifest-path compat/Cargo.toml
       - name: An app from the template, for the desktop and the web
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          cargo install --locked --path . --root "$RUNNER_TEMP/tool"
+          cargo install --locked --git "https://github.com/$GITHUB_REPOSITORY" --rev "$COMMIT" --root "$RUNNER_TEMP/tool"
           export PATH="$RUNNER_TEMP/tool/bin:$PATH"
           cd "$RUNNER_TEMP"
           cargo wisp new hello

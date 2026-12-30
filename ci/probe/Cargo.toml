@@ -5,5 +5,8 @@ edition = "2024"
 publish = false
 description = "CI check of wisp's macOS backend: real input in, the backend's events out."
 
+[lib]
+path = "lib.rs"
+
 [dependencies]
 wisp = { package = "wisp-gui", path = "../.." }

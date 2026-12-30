@@ -126,6 +126,11 @@ pub fn title_bar<M: 'static>(title: &str, maximized: bool) -> Element<M> {
     Element::new(DragArea::new(bar)).fill_width()
 }
 
+/// What the frame and the title bar take from a window's width and height.
+pub(crate) fn frame_size(maximized: bool) -> (f32, f32) {
+    if maximized { (0.0, 36.0) } else { (8.0, 44.0) }
+}
+
 /// Root frame for client-side decorations: a border with resize handles
 /// around the content (and title bar).
 pub struct Frame<M> {

@@ -164,3 +164,28 @@ fn an_update_can_name_the_windows_it_changes() {
     h.send(Some(false));
     assert_eq!(built(&h), [a + 1, b + 1]);
 }
+
+#[test]
+fn an_app_hears_the_room_it_has_before_it_is_drawn() {
+    #[derive(Default)]
+    struct Fits {
+        wide: Vec<bool>,
+    }
+    impl App for Fits {
+        type Message = bool;
+        fn update(&mut self, wide: bool, _: &mut Ctx<bool>) {
+            self.wide.push(wide);
+        }
+        fn on_resize(&mut self, _: WindowId, size: Size) -> Option<bool> {
+            Some(size.w >= 600.0)
+        }
+        fn view(&self, _: WindowId) -> Element<bool> {
+            text(if self.wide.last() == Some(&true) { "wide" } else { "narrow" }).into()
+        }
+    }
+    let mut h = Headless::new(Fits::default(), WindowOptions::new("fits").size(800.0, 300.0), 1.0);
+    assert_eq!(h.app().wide, [true]);
+    h.resize(WindowId::MAIN, Size::new(400.0, 300.0));
+    h.resize(WindowId::MAIN, Size::new(400.0, 300.0));
+    assert_eq!(h.app().wide, [true, false]);
+}

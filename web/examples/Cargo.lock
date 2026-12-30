@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "wisp"
+name = "wisp-gui"
 version = "0.1.0"
 
 [[package]]
 name = "wisp-web-examples"
 version = "0.1.0"
 dependencies = [
- "wisp",
+ "wisp-gui",
 ]

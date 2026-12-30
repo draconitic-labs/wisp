@@ -6,9 +6,9 @@ version = 4
 name = "probe"
 version = "0.0.0"
 dependencies = [
- "wisp",
+ "wisp-gui",
 ]
 
 [[package]]
-name = "wisp"
+name = "wisp-gui"
 version = "0.1.0"

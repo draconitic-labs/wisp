@@ -52,6 +52,13 @@ pub trait App: Sized + 'static {
         None
     }
 
+    /// `window` opened, or changed size: the room there is for its view, in
+    /// logical pixels. A message returned here arrives before the view is
+    /// built, so an app can lay itself out differently in a narrow window.
+    fn on_resize(&mut self, _window: WindowId, _size: Size) -> Option<Self::Message> {
+        None
+    }
+
     /// The user asked to close `window`. Return false to keep it open.
     fn close_requested(&mut self, _window: WindowId, _cx: &mut Ctx<Self::Message>) -> bool {
         true
@@ -199,6 +206,8 @@ struct Win<M> {
     transparent: bool,
     csd: bool,
     maximized: bool,
+    /// What the app was last told of the room for its view.
+    room: Option<Size>,
     configured: bool,
     needs_rebuild: bool,
     anim: bool,
@@ -306,6 +315,7 @@ impl<A: App> Core<A> {
             transparent: opts.transparent || opts.invisible,
             csd,
             maximized: false,
+            room: None,
             configured: false,
             needs_rebuild: true,
             anim: false,
@@ -607,6 +617,13 @@ impl<A: App> Core<A> {
                 w.configured = true;
                 w.tree.resize(size, scale);
                 w.full_redraw = true;
+                let (fw, fh) = if w.csd { crate::ui::widgets::frame_size(maximized) } else { (0.0, 0.0) };
+                let room = Size::new((size.w - fw).max(0.0), (size.h - fh).max(0.0));
+                if w.room.replace(room) != Some(room) {
+                    let id = w.id;
+                    let msg = self.app.on_resize(id, room);
+                    self.update_app(msg.into_iter().collect());
+                }
             }
             PlatformEvent::CloseRequested(h) => {
                 if let Some(i) = self.win_by_handle(h) {

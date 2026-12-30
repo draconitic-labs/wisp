@@ -6,4 +6,4 @@ publish = false
 description = "CI check of wisp's macOS backend: real input in, the backend's events out."
 
 [dependencies]
-wisp = { path = "../.." }
+wisp = { package = "wisp-gui", path = "../.." }

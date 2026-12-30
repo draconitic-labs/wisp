@@ -8,6 +8,8 @@ pub mod headless;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "wasi")]
+pub mod web;
 #[cfg(windows)]
 pub mod windows;
 
@@ -415,7 +417,11 @@ pub fn default_backend() -> std::io::Result<Box<dyn Backend>> {
     {
         macos::open()
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    #[cfg(target_os = "wasi")]
+    {
+        web::open()
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "wasi")))]
     {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "wisp: no native backend for this OS yet"))
     }

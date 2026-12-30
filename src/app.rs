@@ -162,6 +162,10 @@ impl<M: Send + 'static> Ctx<'_, M> {
     /// Run `f` on a background thread and deliver its result as a message.
     pub fn spawn(&mut self, f: impl FnOnce() -> M + Send + 'static) {
         let p = self.proxy.clone();
+        // A page has no threads; the work waits for a turn of its own.
+        #[cfg(target_os = "wasi")]
+        crate::platform::web::later(move || p.send(f()));
+        #[cfg(not(target_os = "wasi"))]
         std::thread::spawn(move || p.send(f()));
     }
     /// A handle for sending messages from other threads.
@@ -788,8 +792,51 @@ fn stats_enabled() -> bool {
 
 /// Run an app until its last window closes or it calls [`Ctx::quit`].
 pub fn run<A: App>(app: A, opts: WindowOptions) -> std::io::Result<()> {
+    #[cfg(target_os = "wasi")]
+    return run_in_page(app, Some(opts));
+    #[cfg(not(target_os = "wasi"))]
+    run_native(app, Some(opts))
+}
+
+/// In a web page: set the app up and return; the page turns the loop
+/// (`platform::web`).
+#[cfg(target_os = "wasi")]
+fn run_in_page<A: App>(app: A, first: Option<WindowOptions>) -> std::io::Result<()> {
     let mut backend = crate::platform::default_backend()?;
-    run_with(app, opts, backend.as_mut())
+    let until_quit = first.is_none();
+    let mut core = Core::new(app, Fonts::system(), backend.waker());
+    core.init(first, backend.as_mut())?;
+    let mut events = Vec::new();
+    let mut done = false;
+    crate::platform::web::keep_running(move || {
+        if done {
+            return None;
+        }
+        let _ = backend.wait(None, &mut events);
+        core.step(backend.as_mut(), std::mem::take(&mut events));
+        core.process_commands(backend.as_mut());
+        if core.quit || (core.wins.is_empty() && !until_quit) {
+            done = true;
+            return None;
+        }
+        core.update_windows(backend.as_mut());
+        for _ in 0..3 {
+            if !core.sync_tooltips() {
+                break;
+            }
+            core.process_commands(backend.as_mut());
+            core.update_windows(backend.as_mut());
+        }
+        core.slowest = None;
+        core.next_deadline().map(|d| d.saturating_duration_since(Instant::now()))
+    });
+    Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn run_native<A: App>(app: A, first: Option<WindowOptions>) -> std::io::Result<()> {
+    let mut backend = crate::platform::default_backend()?;
+    run_loop(app, first, backend.as_mut())
 }
 
 /// Run with a specific backend.
@@ -805,8 +852,10 @@ pub fn run_with<A: App>(app: A, opts: WindowOptions, backend: &mut dyn Backend) 
 /// with [`Ctx::open_window`] work as in [`run`]; there is no
 /// [`WindowId::MAIN`] unless the app opens one.
 pub fn run_until_quit<A: App>(app: A) -> std::io::Result<()> {
-    let mut backend = crate::platform::default_backend()?;
-    run_until_quit_with(app, backend.as_mut())
+    #[cfg(target_os = "wasi")]
+    return run_in_page(app, None);
+    #[cfg(not(target_os = "wasi"))]
+    run_native(app, None)
 }
 
 /// [`run_until_quit`] with a specific backend.

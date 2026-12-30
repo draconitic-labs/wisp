@@ -281,6 +281,8 @@ pub struct Fonts {
 const SANS: &[[&str; 4]] = &[
     ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf"],
     ["NotoSans-Regular.ttf", "NotoSans-Medium.ttf", "NotoSans-SemiBold.ttf", "NotoSans-Bold.ttf"],
+    ["NotoSans[wght].ttf", "", "", ""],
+    ["AdwaitaSans-Regular.ttf", "", "", ""],
     ["OpenSans-Regular.ttf", "OpenSans-Medium.ttf", "OpenSans-Semibold.ttf", "OpenSans-Bold.ttf"],
     ["Roboto-Regular.ttf", "Roboto-Medium.ttf", "", "Roboto-Bold.ttf"],
     ["LiberationSans-Regular.ttf", "", "", "LiberationSans-Bold.ttf"],
@@ -293,6 +295,8 @@ const SANS: &[[&str; 4]] = &[
 const MONO: &[[&str; 4]] = &[
     ["DejaVuSansMono.ttf", "", "", "DejaVuSansMono-Bold.ttf"],
     ["NotoSansMono-Regular.ttf", "NotoSansMono-Medium.ttf", "NotoSansMono-SemiBold.ttf", "NotoSansMono-Bold.ttf"],
+    ["NotoSansMono[wght].ttf", "", "", ""],
+    ["AdwaitaMono-Regular.ttf", "", "", "AdwaitaMono-Bold.ttf"],
     ["LiberationMono-Regular.ttf", "", "", "LiberationMono-Bold.ttf"],
     ["SourceCodePro-Regular.ttf", "SourceCodePro-Medium.ttf", "SourceCodePro-Semibold.ttf", "SourceCodePro-Bold.ttf"],
     ["Hack-Regular.ttf", "", "", "Hack-Bold.ttf"],
@@ -306,9 +310,11 @@ const EMOJI_FONTS: &[&str] = &["Noto-COLRv1.ttf", "NotoColorEmoji.ttf", "seguiem
 
 const FALLBACK: &[&str] = &[
     "NotoSans-Regular.ttf",
+    "NotoSans[wght].ttf",
     "DejaVuSans.ttf",
     "NotoSansSymbols2-Regular.ttf",
     "NotoSansSymbols-Regular.ttf",
+    "NotoSansSymbols[wght].ttf",
     "NotoSansMath-Regular.ttf",
     "NotoEmoji-Regular.ttf",
     "Symbola.ttf",
@@ -377,10 +383,15 @@ fn name_rank(file: &str, script: &str) -> Option<u8> {
 }
 
 /// File names to try for each face (regular, medium, semibold, bold) of
-/// the family `name`: "Noto Sans" gives NotoSans-Regular.ttf, .otf, and so on.
+/// the family `name`: "Noto Sans" gives NotoSans-Regular.ttf, .otf, and so
+/// on. Fedora ships most families only as one variable font,
+/// `NotoSans[wght].ttf`, which stands for the regular face.
 fn family_files(name: &str) -> [Vec<String>; 4] {
     let stem: String = name.chars().filter(|c| !c.is_whitespace()).collect();
-    ["Regular", "Medium", "SemiBold", "Bold"].map(|style| ["ttf", "otf"].iter().map(|ext| format!("{stem}-{style}.{ext}")).collect())
+    ["Regular", "Medium", "SemiBold", "Bold"].map(|style| {
+        let one: &[&str] = if style == "Regular" { &["[wght].ttf", "[wdth,wght].ttf", "[opsz,wght].ttf", "-VF.ttf"] } else { &[] };
+        ["ttf", "otf"].iter().map(|ext| format!("{stem}-{style}.{ext}")).chain(one.iter().map(|end| format!("{stem}{end}"))).collect()
+    })
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -853,9 +864,10 @@ mod tests {
     #[test]
     fn a_family_name_becomes_its_file_names() {
         let f = family_files("Noto Sans");
-        assert_eq!(f[0], ["NotoSans-Regular.ttf", "NotoSans-Regular.otf"]);
+        assert_eq!(f[0][..2], ["NotoSans-Regular.ttf", "NotoSans-Regular.otf"]);
         assert_eq!(f[3][0], "NotoSans-Bold.ttf");
         assert_eq!(family_files("Hack")[2][1], "Hack-SemiBold.otf");
+        assert!(f[0].iter().any(|n| n == "NotoSans[wght].ttf") && f[3].len() == 2, "a variable font stands for the regular face");
     }
 
     #[test]

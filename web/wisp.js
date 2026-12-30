@@ -57,7 +57,7 @@ export class WispWindow {
     const finger = (kind) => (e) => { const [x, y] = this.spot(e); this.send(kind, x, y, e.pointerId); };
     const mouse = (kind) => (e) => { const [x, y] = this.spot(e); this.send(kind, x, y, mods(e), Math.max(e.button, 0)); };
     const on = (type, touch, other) => c.addEventListener(type, (e) => (e.pointerType === 'touch' ? touch : other)?.(e));
-    on('pointerdown', finger(21), (e) => { mouse(4)(e); mouse(5)(e); });
+    on('pointerdown', finger(21), (e) => { mouse(4)(e); this.program.wasi.moment = e.timeStamp; mouse(5)(e); }); // when it was pressed, not when a busy page got to it: two presses make a double click
     c.addEventListener('pointerdown', (e) => c.setPointerCapture(e.pointerId));
     on('pointermove', finger(22), mouse(4));
     on('pointerup', finger(23), mouse(6));
@@ -152,6 +152,7 @@ export class Program {
     clearTimeout(this.timer);
     this.due = Infinity;
     const next = this.call(() => this.exports.wisp_turn());
+    this.wasi.moment = null;
     if (next >= 0) this.soon(Math.max(next, 1));
   }
   end() { this.call(() => { throw new Exit(0); }); }

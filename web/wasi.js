@@ -223,7 +223,7 @@ export class Wasi {
       environ_sizes_get: (c, s) => (w.sizes(env(), c, s), 0),
       clock_res_get: (_id, p) => (w.view.setBigUint64(p, 1000n, true), 0),
       clock_time_get: (id, _prec, p) => {
-        const ms = id === 0 ? performance.timeOrigin + performance.now() : performance.now();
+        const ms = id === 0 ? performance.timeOrigin + performance.now() : w.moment ?? performance.now();
         w.view.setBigUint64(p, BigInt(Math.round(ms * 1e6)), true);
         return 0;
       },

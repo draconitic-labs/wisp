@@ -130,6 +130,7 @@ impl WindowOptions {
         self
     }
     /// The error a backend returns for a role it does not have.
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn role_unsupported(&self, backend: &str) -> Option<std::io::Error> {
         let what = match self.role {
             SurfaceRole::Toplevel => return None,

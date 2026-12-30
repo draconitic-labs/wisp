@@ -15,6 +15,7 @@ use super::keys::{self, Keymap, ModState};
 use super::sys::{self, Mmap, POLLIN, POLLOUT, PollFd};
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, Key, KeyEvent, MouseButton, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
+use crate::platform::touch::{Phase, Touch};
 use crate::platform::{Anchor, Backend, Handle, KeyboardMode, Layer, OutputInfo, PlatformEvent, SurfaceRole, Waker, WindowOptions, clip_surrounding};
 use crate::render::merge_rects;
 use crate::render::raster::Target;
@@ -197,6 +198,10 @@ impl Rd<'_> {
     }
 }
 
+/// Answers from other applications that came late: for what, their type, and
+/// the data.
+type Late = Arc<Mutex<Vec<(For, &'static str, Option<Vec<u8>>)>>>;
+
 // ------------------------------------------------------------- objects ---
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,6 +214,7 @@ enum Obj {
     Seat,
     Pointer,
     Keyboard,
+    Touch,
     Output,
     WmBase,
     Surface(Handle),
@@ -400,11 +406,15 @@ pub struct Wayland {
     payload: Vec<u8>,
     wake_r: OwnedFd,
     wake_w: Arc<File>,
-    /// Data that came after [`ANSWER_AT_ONCE`]: for what, its type, and it.
-    late: Arc<Mutex<Vec<(For, &'static str, Option<Vec<u8>>)>>>,
+    /// Data that came after [`ANSWER_AT_ONCE`].
+    late: Late,
     // Input.
     pointer: Option<u32>,
     keyboard: Option<u32>,
+    touchscreen: Option<u32>,
+    touch: Touch,
+    /// The window the fingers are on.
+    touched: Option<Handle>,
     shape_device: Option<u32>,
     pointer_focus: Option<Handle>,
     pointer_pos: Point,
@@ -533,6 +543,9 @@ impl Wayland {
             wake_w: Arc::new(File::from(wake_w)),
             late: Arc::default(),
             pointer: None,
+            touchscreen: None,
+            touch: Touch::default(),
+            touched: None,
             keyboard: None,
             shape_device: None,
             pointer_focus: None,
@@ -948,6 +961,7 @@ impl Wayland {
             }
             (Obj::Pointer, _) => self.pointer_event(op, &mut r),
             (Obj::Keyboard, _) => self.keyboard_event(op, &mut r),
+            (Obj::Touch, _) => self.touch_event(op, &mut r),
             (Obj::TextInput, _) => self.text_input_event(op, &mut r),
             (Obj::DataDevice, 0) => {
                 let offer = r.u();
@@ -1114,6 +1128,50 @@ impl Wayland {
                 }
             }
         }
+        if caps & 4 != 0 && self.touchscreen.is_none() {
+            let t = self.new_id(Obj::Touch);
+            self.conn.send(seat, 2, &[Arg::U(t)]);
+            self.touchscreen = Some(t);
+        } else if caps & 4 == 0 {
+            if let Some(t) = self.touchscreen.take() {
+                if v >= 3 {
+                    self.destroy(t, 0);
+                }
+            }
+        }
+    }
+
+    fn touch_event(&mut self, op: u16, r: &mut Rd) {
+        let (id, phase, pos) = match op {
+            0 => {
+                let (serial, _time, surface, id, x, y) = (r.u(), r.u(), r.u(), r.i(), r.f(), r.f());
+                (self.last_serial, self.press_serial) = (serial, serial);
+                if self.touch.is_idle() {
+                    self.touched = self.win_by_surface(surface);
+                }
+                (id, Phase::Down, Point::new(x, y))
+            }
+            1 => {
+                (self.last_serial, _) = (r.u(), r.u());
+                (r.i(), Phase::Up, Point::ZERO)
+            }
+            2 => {
+                let (_time, id, x, y) = (r.u(), r.i(), r.f(), r.f());
+                (id, Phase::Move, Point::new(x, y))
+            }
+            // The compositor took all of them, whatever their ids.
+            4 => (self.touch.id().unwrap_or(0) as i32, Phase::Cancel, Point::ZERO),
+            _ => return,
+        };
+        let mut out = Vec::new();
+        self.touch.event(id.into(), phase, pos, Instant::now(), &mut out);
+        self.fingers(out);
+    }
+
+    fn fingers(&mut self, out: Vec<(PointerKind, Point)>) {
+        let Some(h) = self.touched else { return };
+        let mods = self.mods.modifiers();
+        self.events.extend(out.into_iter().map(|(kind, pos)| PlatformEvent::Pointer(h, PointerEvent { kind, pos, mods, clicks: 1 })));
     }
 
     /// Apply an acknowledged configure.
@@ -1817,6 +1875,9 @@ impl Backend for Wayland {
         if self.pointer_focus == Some(h) {
             self.pointer_focus = None;
         }
+        if self.touched == Some(h) {
+            self.touched = None;
+        }
         if self.kb_focus == Some(h) {
             self.kb_focus = None;
             self.repeat = None;
@@ -1994,8 +2055,8 @@ impl Backend for Wayland {
         {
             let now = Instant::now();
             let mut deadline = timeout.map(|t| now + t);
-            if let Some(rp) = &self.repeat {
-                deadline = Some(deadline.map_or(rp.next, |d| d.min(rp.next)));
+            for t in [self.repeat.as_ref().map(|r| r.next), self.touch.deadline()].into_iter().flatten() {
+                deadline = Some(deadline.map_or(t, |d| d.min(t)));
             }
             let ms = match deadline {
                 None => -1,
@@ -2015,6 +2076,9 @@ impl Backend for Wayland {
         }
         self.dispatch()?;
         self.fire_repeat();
+        let mut fingers = Vec::new();
+        self.touch.tick(Instant::now(), &mut fingers);
+        self.fingers(fingers);
         out.append(&mut self.events);
         Ok(())
     }

@@ -128,6 +128,17 @@ impl Touch {
         }
     }
 
+    /// No finger is down.
+    pub fn is_idle(&self) -> bool {
+        self.finger.is_none()
+    }
+
+    /// The finger that counts.
+    #[cfg(target_os = "linux")]
+    pub fn id(&self) -> Option<i64> {
+        self.finger.as_ref().map(|f| f.id)
+    }
+
     /// What time alone does: a finger that rests, and a fling.
     pub fn tick(&mut self, now: Instant, out: &mut Vec<(PointerKind, Point)>) {
         if let Some(f) = self.finger.as_mut().filter(|f| f.doing == Doing::Waiting && now.duration_since(f.began) >= HOLD) {

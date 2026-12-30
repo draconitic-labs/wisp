@@ -1,12 +1,15 @@
-//! Linux backends: Wayland first, X11 as fallback, either one with the
-//! AT-SPI accessibility bridge.
+//! Linux backends: Wayland first, X11 as fallback, and the bare screen where
+//! there is neither; the first two with the AT-SPI accessibility bridge.
 
 pub(crate) mod atspi;
 mod ibus;
 pub(crate) mod cursor;
 mod dnd;
 pub mod dbus;
+mod drm;
+mod evdev;
 pub(crate) mod keys;
+pub mod kms;
 pub(crate) mod sys;
 pub mod wayland;
 pub mod x11;
@@ -23,6 +26,9 @@ use std::time::Duration;
 /// the accessibility bridge.
 pub fn open() -> std::io::Result<Box<dyn Backend>> {
     let display = open_display()?;
+    if on_bare_screen() {
+        return Ok(display);
+    }
     let bridge = atspi::Bridge::start(display.waker());
     Ok(Box::new(Linux { display, bridge }))
 }
@@ -105,9 +111,22 @@ impl Backend for Linux {
     }
 }
 
+/// No desktop is running, or `WISP_BACKEND=kms` says to ignore it.
+fn on_bare_screen() -> bool {
+    match std::env::var("WISP_BACKEND").as_deref() {
+        Ok("kms") => true,
+        Ok("wayland" | "x11") => false,
+        _ => ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"].iter().all(|v| std::env::var_os(v).is_none()),
+    }
+}
+
 /// Connect to the session's display server: Wayland when `WAYLAND_DISPLAY`
-/// is set (override with `WISP_BACKEND=x11`), otherwise X11.
+/// is set, otherwise X11. With neither, take the whole screen
+/// ([`kms`]). `WISP_BACKEND=wayland|x11|kms` overrides.
 pub fn open_display() -> std::io::Result<Box<dyn Backend>> {
+    if on_bare_screen() {
+        return Ok(Box::new(kms::Kms::open().map_err(|e| std::io::Error::new(e.kind(), format!("{e} (and neither WAYLAND_DISPLAY nor DISPLAY is set)")))?));
+    }
     let choice = std::env::var("WISP_BACKEND").unwrap_or_default();
     let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some();
     if choice != "x11" && wayland_session {

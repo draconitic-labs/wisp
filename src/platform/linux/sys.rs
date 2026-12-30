@@ -45,7 +45,20 @@ unsafe extern "C" {
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
     fn getrusage(who: i32, usage: *mut core::ffi::c_long) -> i32;
+    #[link_name = "ioctl"]
+    fn libc_ioctl(fd: i32, request: IoctlRequest, ...) -> i32;
+    fn mount(source: *const core::ffi::c_char, target: *const core::ffi::c_char, kind: *const core::ffi::c_char, flags: core::ffi::c_ulong, data: *const c_void) -> i32;
+    fn sync();
+    fn reboot(how: i32) -> i32;
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, path: *const core::ffi::c_char, mask: u32) -> i32;
 }
+
+/// The type of `ioctl`'s request in each C library.
+#[cfg(target_env = "musl")]
+type IoctlRequest = i32;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = core::ffi::c_ulong;
 
 pub const POLLIN: i16 = 0x1;
 pub const POLLOUT: i16 = 0x4;
@@ -264,6 +277,61 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// `ioctl(2)`, again when a signal cut it short.
+///
+/// # Safety
+/// `arg` must be what `request` reads and writes on `fd`.
+pub unsafe fn ioctl(fd: RawFd, request: u64, arg: *mut c_void) -> io::Result<()> {
+    loop {
+        // SAFETY: the caller's.
+        if unsafe { libc_ioctl(fd, request as IoctlRequest, arg) } >= 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// A non-blocking inotify descriptor that becomes readable when an entry of
+/// `dir` appears or changes its permissions (udev sets them after creating
+/// a device).
+pub fn watch_dir(dir: &std::ffi::CStr) -> io::Result<std::fs::File> {
+    const IN_ATTRIB: u32 = 4;
+    const IN_CREATE: u32 = 0x100;
+    // SAFETY: a plain call.
+    let fd = unsafe { inotify_init1(O_NONBLOCK | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just created and owned only here.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // SAFETY: `dir` is a C string for the call.
+    if unsafe { inotify_add_watch(fd, dir.as_ptr(), IN_CREATE | IN_ATTRIB) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// When this program is the machine's first (pid 1, the kernel's `init`),
+/// nothing has set up `/dev`; do it.
+pub fn mount_devices() {
+    let _ = std::fs::create_dir("/dev");
+    // SAFETY: C strings for the call. A failure (already mounted) is fine.
+    unsafe { mount(c"dev".as_ptr(), c"/dev".as_ptr(), c"devtmpfs".as_ptr(), 0, std::ptr::null()) };
+}
+
+/// Switch the machine off. For pid 1, whose exit is a kernel panic.
+pub fn power_off() {
+    const POWER_OFF: i32 = 0x4321_fedc;
+    // SAFETY: plain calls; `reboot` returns only when it is not allowed.
+    unsafe {
+        sync();
+        reboot(POWER_OFF);
+    }
+}
+
 /// Set or clear O_NONBLOCK on an fd we own.
 pub fn set_nonblocking(fd: &impl AsRawFd, on: bool) -> io::Result<()> {
     const F_GETFL: i32 = 3;
@@ -302,18 +370,22 @@ pub struct Mmap {
 impl Mmap {
     /// Map `len` bytes of `fd` shared and writable.
     pub fn shared(fd: &impl AsRawFd, len: usize) -> io::Result<Mmap> {
-        Self::map(fd.as_raw_fd(), len, PROT_READ | PROT_WRITE, MAP_SHARED)
+        Self::map(fd.as_raw_fd(), len, PROT_READ | PROT_WRITE, MAP_SHARED, 0)
+    }
+    /// Map `len` bytes of `fd` from `offset`, shared and writable.
+    pub fn shared_at(fd: &impl AsRawFd, len: usize, offset: i64) -> io::Result<Mmap> {
+        Self::map(fd.as_raw_fd(), len, PROT_READ | PROT_WRITE, MAP_SHARED, offset)
     }
     /// Map `len` bytes of `fd` private and read-only (keymaps).
     pub fn read_only(fd: &impl AsRawFd, len: usize) -> io::Result<Mmap> {
-        Self::map(fd.as_raw_fd(), len, PROT_READ, MAP_PRIVATE)
+        Self::map(fd.as_raw_fd(), len, PROT_READ, MAP_PRIVATE, 0)
     }
-    fn map(fd: RawFd, len: usize, prot: i32, flags: i32) -> io::Result<Mmap> {
+    fn map(fd: RawFd, len: usize, prot: i32, flags: i32, offset: i64) -> io::Result<Mmap> {
         if len == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty mapping"));
         }
         // SAFETY: a fresh mapping chosen by the kernel; validity checked below.
-        let p = unsafe { mmap(std::ptr::null_mut(), len, prot, flags, fd, 0) };
+        let p = unsafe { mmap(std::ptr::null_mut(), len, prot, flags, fd, offset) };
         if p as isize == -1 {
             return Err(io::Error::last_os_error());
         }

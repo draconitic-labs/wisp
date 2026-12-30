@@ -6,11 +6,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: |
           sudo apt-get update -q
           sudo apt-get install -yq xvfb imagemagick fonts-inter fonts-noto-mono libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers libwebkit2gtk-4.1-dev librsvg2-dev >/dev/null
           rustc --version; nproc
       - run: xvfb-run -a -s "-screen 0 1000x700x24" ./compare/measure.sh ${{ matrix.app }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with: { name: "${{ matrix.app }}", path: compare/out }

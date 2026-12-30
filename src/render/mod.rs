@@ -183,8 +183,31 @@ impl DisplayList {
 }
 
 /// Merge rectangles: overlapping or free-to-join pairs always, then the
-/// pairs that waste the least area until at most `max` remain.
-pub fn merge_rects(mut rects: Vec<IRect>, max: usize) -> Vec<IRect> {
+/// pairs that waste the least area until at most `max` remain. A long list
+/// (a large popup of which every piece changed) is taken in as it goes,
+/// with never more than `FEW` in hand: joining the best pair of all of
+/// them again and again would cost the cube of their number, seconds for a
+/// few thousand.
+pub fn merge_rects(rects: Vec<IRect>, max: usize) -> Vec<IRect> {
+    const FEW: usize = 24;
+    if rects.len() <= FEW {
+        return merge_few(rects, max);
+    }
+    let mut kept = Vec::with_capacity(FEW + 1);
+    for r in rects {
+        // Most pieces of a large change lie inside one already taken in.
+        if kept.iter().any(|k: &IRect| k.union(&r) == *k) {
+            continue;
+        }
+        kept.push(r);
+        if kept.len() > FEW {
+            kept = merge_few(kept, FEW);
+        }
+    }
+    merge_few(kept, max)
+}
+
+fn merge_few(mut rects: Vec<IRect>, max: usize) -> Vec<IRect> {
     'restart: loop {
         let mut best: Option<(usize, usize, i64)> = None;
         for i in 0..rects.len() {
@@ -603,6 +626,32 @@ mod tests {
         };
         let d = build(Color::WHITE).damage_since(&build(Color::BLACK), IRect::new(0, 0, 200, 200));
         assert_eq!(d, vec![IRect::new(120, 0, 40, 40)]);
+    }
+
+    #[test]
+    fn a_change_of_thousands_of_pieces_is_merged_at_once() {
+        // A list of 3000 separate pieces scrolled by a few pixels: 6000
+        // rectangles, which took this function most of a minute.
+        let rects: Vec<IRect> = (0..6000).map(|i| IRect::new(i % 60 * 30, i / 60 * 10, 20, 6)).collect();
+        let all = rects.iter().fold(IRect::default(), |a, b| a.union(b));
+        // The time this thread ran, which other work on the machine leaves alone.
+        let used = || crate::platform::Usage::now().cpu;
+        let t = used();
+        let m = merge_rects(rects.clone(), 6);
+        let took = used() - t;
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(m.len() <= 6, "{m:?}");
+        assert!(rects.iter().all(|r| m.iter().any(|m| m.union(r) == *m)), "a piece is left out: {m:?}");
+        assert_eq!(m.iter().fold(IRect::default(), |a, b| a.union(b)), all);
+    }
+
+    #[test]
+    fn far_apart_changes_stay_apart_in_a_long_list() {
+        // Two blocks of 100 pieces at the ends of a panel.
+        let block = |x: i32| (0..100).map(move |i| IRect::new(x + i % 10 * 12, i / 10 * 4, 10, 3));
+        let m = merge_rects(block(0).chain(block(1800)).collect(), 6);
+        let area: i64 = m.iter().map(IRect::area).sum();
+        assert!(area <= 2 * 118 * 39, "{m:?}");
     }
 
     #[test]

@@ -8,6 +8,8 @@ pub mod headless;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg_attr(not(any(target_os = "linux", target_os = "wasi")), allow(dead_code))]
+pub(crate) mod touch;
 #[cfg(target_os = "wasi")]
 pub mod web;
 #[cfg(windows)]

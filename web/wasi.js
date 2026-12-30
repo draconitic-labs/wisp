@@ -137,7 +137,7 @@ export class Wasi {
     this.out = out ?? ((t, s) => (s === 2 ? console.warn : console.log)(t.replace(/\n$/, '')));
     this.input = input;
     this.fds = [{ std: 0 }, { std: 1 }, { std: 2 }, { node: files.root, path: '/', pre: '/' }];
-    if (cwd !== '/') this.fds.push({ node: files.lookup(cwd) ?? files.root, path: cwd, pre: '.' });
+    // (wasi-libc takes a second folder named '.' for the root as well, so there is only the one.)
     this.text = [new TextDecoder(), new TextDecoder(), new TextDecoder()];
   }
   /** Give it the instance's memory before anything runs. */

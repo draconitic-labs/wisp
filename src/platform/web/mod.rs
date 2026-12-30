@@ -92,7 +92,7 @@ pub(crate) fn keep_running(turn: impl FnMut() -> Option<Duration> + 'static) {
     wake_page();
 }
 
-pub(crate) fn later(job: impl FnOnce() + 'static) {
+pub fn later(job: impl FnOnce() + 'static) {
     JOBS.with(|j| j.borrow_mut().push_back(Box::new(job)));
     wake_page();
 }

@@ -106,7 +106,7 @@ export class Program {
   static async start({ module, files, env = {}, args, cwd, host, imports = {}, start = 'start', out }) {
     const p = new Program(host);
     p.wasi = new Wasi({ files, env, args, cwd, out });
-    const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: p.wasi.imports, wisp: p.imports, ...imports });
+    const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: p.wasi.imports, wisp: p.imports, ...(typeof imports === 'function' ? imports(p) : imports) });
     p.exports = instance.exports;
     p.wasi.attach(p.exports.memory);
     p.exports._initialize?.();
@@ -129,13 +129,14 @@ export class Program {
   /** One output a line: name, x, y, width, height, scale. */
   outputs(list) { this.send(11, 0, 0, 0, 0, 0, list.map((o) => [o.name, o.x, o.y, o.width, o.height, o.scale ?? 1].join('\t')).join('\n')); }
   call(f) {
+    const began = performance.now();
     try { return f(); } catch (e) {
       this.ended = true;
       clearTimeout(this.timer);
       for (const w of [...this.windows.values()]) { this.windows.delete(w.id); this.host.closeWindow?.(w); }
       this.host.exited?.(e instanceof Exit ? e.code : 1, e);
       if (!(e instanceof Exit)) throw e;
-    }
+    } finally { this.host.busy?.(performance.now() - began); }
   }
   soon(ms) {
     const due = performance.now() + ms;

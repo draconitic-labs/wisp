@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn gethostname(name: *mut u8, len: usize) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
+    fn getrusage(who: i32, usage: *mut core::ffi::c_long) -> i32;
 }
 
 pub const POLLIN: i16 = 0x1;
@@ -63,6 +64,16 @@ const O_CLOEXEC: i32 = 0o2000000;
 /// Room for this many fds in one control message.
 const MAX_FDS: usize = 28;
 const HDR: usize = std::mem::size_of::<usize>() + 8; // cmsghdr: size_t len, int level, int type
+
+/// What the calling thread has used since it began.
+pub fn thread_usage() -> crate::platform::Usage {
+    const RUSAGE_THREAD: i32 = 1;
+    let mut r = [0; 18];
+    // SAFETY: `struct rusage` is two `timeval`s of two longs, and 14 longs.
+    unsafe { getrusage(RUSAGE_THREAD, r.as_mut_ptr()) };
+    let time = |i: usize| std::time::Duration::new(r[i] as u64, r[i + 1] as u32 * 1000);
+    crate::platform::Usage { cpu: time(0) + time(2), page_ins: r[9], waits: r[16], preempted: r[17] }
+}
 
 fn cmsg_space(n_fds: usize) -> usize {
     let align = std::mem::size_of::<usize>();

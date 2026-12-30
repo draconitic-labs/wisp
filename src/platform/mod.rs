@@ -306,6 +306,26 @@ pub enum PlatformEvent {
 /// Wakes the event loop from another thread.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// What a thread has used: tells an interface that computes from one that
+/// waits for a file or a lock, or for a processor.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Usage {
+    pub cpu: std::time::Duration,
+    pub waits: i64,
+    pub preempted: i64,
+    pub page_ins: i64,
+}
+
+impl Usage {
+    /// The calling thread's so far; zeros where the system does not say.
+    pub fn now() -> Usage {
+        #[cfg(target_os = "linux")]
+        return linux::sys::thread_usage();
+        #[cfg(not(target_os = "linux"))]
+        Usage::default()
+    }
+}
+
 /// What every windowing backend provides.
 pub trait Backend {
     fn create_window(&mut self, opts: &WindowOptions) -> std::io::Result<Handle>;

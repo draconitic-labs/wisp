@@ -7,7 +7,7 @@
 
 use crate::event::{Cursor, DragData, DragKind, ImeEvent, ImeState, KeyEvent, PointerEvent, PointerKind};
 use crate::geom::{IRect, Point, Size};
-use crate::platform::{Backend, Handle, OutputInfo, PlatformEvent, SurfaceRole, WindowOptions, Waker};
+use crate::platform::{Backend, Handle, OutputInfo, PlatformEvent, SurfaceRole, Usage, WindowOptions, Waker};
 use crate::render::Renderer;
 use crate::text::Fonts;
 use crate::ui::widgets::chrome::{Frame, edge_cursor, frame_edge, title_bar};
@@ -233,6 +233,8 @@ pub(crate) struct Core<A: App> {
 }
 
 impl<A: App> Core<A> {
+    /// The longest step of this turn of the event loop, if one was long.
+    slowest: Option<(Duration, &'static str, String)>,
     fn new(app: A, fonts: Fonts, waker: Waker) -> Self {
         let theme = app.theme();
         Core {
@@ -251,6 +253,15 @@ impl<A: App> Core<A> {
         }
     }
 
+            slowest: None,
+        }
+    }
+
+    /// Notes how long `what` took for window `i`, for [`report`].
+    fn took(&mut self, since: Instant, what: &'static str, i: usize) {
+        let d = since.elapsed();
+        if d >= SLOW_STEP && self.slowest.as_ref().is_none_or(|s| s.0 < d) {
+            self.slowest = Some((d, what, self.wins[i].title.clone()));
     fn init(&mut self, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
         if let Some(opts) = first {
             self.open_window(WindowId::MAIN, opts, backend)?;
@@ -443,7 +454,9 @@ impl<A: App> Core<A> {
                 self.rebuild(i);
             }
             let w = &mut self.wins[i];
+                let t = Instant::now();
             if !w.configured {
+                self.took(t, "view", i);
                 continue;
             }
             let t0 = Instant::now();
@@ -453,6 +466,8 @@ impl<A: App> Core<A> {
             for (d, id, token) in std::mem::take(&mut w.tree.requests.timers) {
                 self.widget_timers.insert(TimerKey(w.id, id, token), Instant::now() + d);
             }
+            self.took(t0, "layout", i);
+            let w = &mut self.wins[i];
             if !(w.tree.needs_paint || w.full_redraw) || !backend.can_present(w.handle) {
                 continue;
             }
@@ -503,6 +518,7 @@ impl<A: App> Core<A> {
         }
         // Assistive technology sees what was just painted; one that has just
         // begun to listen sees every window. A tree not yet laid out has no
+            self.took(t1, "drawing", i);
         // widget ids; it is sent once it is painted.
         let session = backend.access_session();
         let fresh = session != self.access_session;
@@ -801,6 +817,19 @@ const SLOW_TURN: Duration = Duration::from_millis(300);
 
 /// The event loop. With a first window it ends when the last window closes;
 /// without one, only on [`Ctx::quit`].
+/// A step this long is named in that report.
+const SLOW_STEP: Duration = Duration::from_millis(100);
+
+/// Why a turn took `busy`, `step` of it before drawing: its longest step,
+/// and whether the thread computed (`used` near `busy`), waited for
+/// something (few waits), or for a processor (preempted often).
+fn report(busy: Duration, step: Duration, slowest: Option<(Duration, &str, String)>, used: Usage) -> String {
+    let mut s = format!("wisp: not responding for {} ms ({} ms in events and messages, {} ms in drawing", busy.as_millis(), step.as_millis(), (busy - step).as_millis());
+    if let Some((d, what, title)) = slowest {
+        s += &format!("; longest the {what} of \"{title}\", {} ms", d.as_millis());
+    }
+    s + &format!("; ran {} ms, waited {}, preempted {}, page-ins {})", used.cpu.as_millis(), used.waits, used.preempted, used.page_ins)
+}
 fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
     let fonts = Fonts::system();
     if !fonts.has_fonts() {
@@ -815,6 +844,7 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
     loop {
         core.process_commands(backend);
         if core.quit || (core.wins.is_empty() && !until_quit) {
+    let mut before = Usage::now();
             return Ok(());
         }
         core.update_windows(backend);
@@ -829,14 +859,22 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
         let timeout = core.next_deadline().map(|d| d.saturating_duration_since(Instant::now()));
         let busy = woke.elapsed();
         if busy >= SLOW_TURN {
-            let step = stepped - woke;
-            eprintln!("wisp: not responding for {} ms ({} ms in events and messages, {} ms in drawing)", busy.as_millis(), step.as_millis(), (busy - step).as_millis());
+            let now = Usage::now();
+            let used = Usage {
+                cpu: now.cpu.saturating_sub(before.cpu),
+                waits: now.waits - before.waits,
+                preempted: now.preempted - before.preempted,
+                page_ins: now.page_ins - before.page_ins,
+            };
+            eprintln!("{}", report(busy, stepped - woke, core.slowest.take(), used));
         }
         backend.wait(timeout, &mut events)?;
         woke = Instant::now();
         let batch = std::mem::take(&mut events);
+        core.slowest = None;
         core.step(backend, batch);
         stepped = Instant::now();
+        before = Usage::now();
     }
 }
 
@@ -1065,5 +1103,48 @@ impl<A: App> Headless<A> {
             return None;
         }
         Some(crate::color::Color::from_premul(p.data[(y * p.width + x) as usize]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Slow;
+
+    impl App for Slow {
+        type Message = ();
+        fn update(&mut self, _: (), _: &mut Ctx<()>) {}
+        fn view(&self, _: WindowId) -> Element<()> {
+            std::thread::sleep(Duration::from_millis(120));
+            crate::ui::widgets::gap(1.0)
+        }
+    }
+
+    #[test]
+    fn a_slow_turn_names_its_longest_step() {
+        let h = Headless::new(Slow, WindowOptions::new("panel"), 1.0);
+        let (d, what, title) = h.core.slowest.clone().expect("noted");
+        assert!(d >= Duration::from_millis(120));
+        assert_eq!((what, title.as_str()), ("view", "panel"));
+        let used = Usage { cpu: Duration::from_millis(3), waits: 1, preempted: 2, page_ins: 0 };
+        let ms = Duration::from_millis;
+        assert_eq!(
+            report(ms(400), ms(1), Some((ms(390), what, title)), used),
+            "wisp: not responding for 400 ms (1 ms in events and messages, 399 ms in drawing; longest the view of \"panel\", 390 ms; ran 3 ms, waited 1, preempted 2, page-ins 0)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn usage_tells_work_from_waiting() {
+        let a = Usage::now();
+        std::thread::sleep(Duration::from_millis(60));
+        let b = Usage::now();
+        assert!(b.cpu - a.cpu < Duration::from_millis(30) && b.waits > a.waits);
+        let t = Instant::now();
+        while Usage::now().cpu - b.cpu < Duration::from_millis(30) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+        }
     }
 }

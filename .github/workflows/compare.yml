@@ -1,0 +1,16 @@
+name: Compare
+on: { push: { branches: [compare] } }
+jobs:
+  measure:
+    strategy: { fail-fast: false, matrix: { app: [wisp, egui, iced, slint, tauri, electron] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq xvfb imagemagick fonts-inter fonts-noto-mono libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dri libegl1 libvulkan1 mesa-vulkan-drivers libwebkit2gtk-4.1-dev librsvg2-dev >/dev/null
+          rustc --version; nproc
+      - run: xvfb-run -a -s "-screen 0 1000x700x24" ./compare/measure.sh ${{ matrix.app }}
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.app }}", path: compare/out }

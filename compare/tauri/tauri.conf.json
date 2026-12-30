@@ -1,0 +1,2 @@
+{ "productName": "todo-tauri", "version": "0.1.0", "identifier": "com.example.todo", "build": { "frontendDist": "ui" },
+  "app": { "windows": [{ "title": "To do", "width": 420, "height": 520 }], "security": { "csp": null } }, "bundle": { "active": false, "icon": ["icon.png"] } }

@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>To do</title>
+<style>body{font:14px system-ui;margin:16px;height:calc(100vh - 32px);display:flex;flex-direction:column;gap:12px}h1{font-size:24px;margin:0}form{display:flex;gap:8px}input[name=t]{flex:1}main{flex:1;overflow:auto;display:grid;gap:8px;align-content:start}</style>
+<h1>To do</h1><form><input name="t" placeholder="What next?" autocomplete="off"><button>Add</button></form><main></main><footer>0 left</footer>
+<script>
+const main = document.querySelector('main'), foot = document.querySelector('footer');
+const count = () => (foot.textContent = main.querySelectorAll('input:not(:checked)').length + ' left');
+document.forms[0].onsubmit = (e) => {
+  e.preventDefault();
+  const t = e.target.t.value; if (!t) return;
+  const l = document.createElement('label'), c = document.createElement('input');
+  c.type = 'checkbox'; c.onchange = count; l.append(c, ' ' + t); main.append(l); e.target.t.value = ''; count();
+};
+</script>

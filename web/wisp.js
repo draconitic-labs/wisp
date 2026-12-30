@@ -23,7 +23,8 @@ export class WispWindow {
     this.title = options.title;
     this.canvas = document.createElement('canvas');
     this.canvas.tabIndex = -1;
-    this.context = this.canvas.getContext('2d');
+    this.context = this.canvas.getContext('2d', { willReadFrequently: true }); // kept in memory: it only ever takes finished pixels
+    this.canvas.addEventListener('contextrestored', () => this.again?.());
     this.size = [0, 0, 0, false];
     if (!options.clickThrough) this.listen();
   }
@@ -168,7 +169,11 @@ export class Program {
       window_request: (id, what) => { const w = win(id); if (w) this.host.windowRequest?.(w, REQUESTS[what]); },
       window_present: (id, w, h, pixels, rects, count) => {
         const m = this.exports.memory.buffer;
-        win(id)?.present(w, h, new Uint8ClampedArray(m, pixels, w * h * 4), new Int32Array(m, rects, count * 4));
+        const v = win(id);
+        if (!v) return;
+        v.present(w, h, new Uint8ClampedArray(m, pixels, w * h * 4), new Int32Array(m, rects, count * 4));
+        // The browser may drop a canvas's pixels when the graphics driver restarts; the program still has them.
+        v.again = () => v.present(w, h, new Uint8ClampedArray(this.exports.memory.buffer, pixels, w * h * 4), [0, 0, w, h]);
       },
       request_frame: (id) => requestAnimationFrame(() => { if (win(id)) this.send(2, id); }),
       open_uri: (ptr, len) => { const u = this.text(ptr, len); if (/^(https?|mailto):/i.test(u)) open(u, '_blank', 'noopener'); },

@@ -14,6 +14,7 @@ use crate::image::Image;
 use crate::ui::{Element, Length, Widget};
 use std::borrow::Cow;
 
+pub(crate) use chrome::frame_size;
 pub use chrome::{DragArea, WindowControls, title_bar};
 pub use controls::{Button, Progress, Slider, Spinner, Toggle, Variant};
 pub use drag::{DragSource, DropTarget};

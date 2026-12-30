@@ -17,7 +17,7 @@ class Node {
     if (type === DIR) this.entries = new Map();
     if (type === FILE) { this.data = new Uint8Array(0); this.size = 0; }
   }
-  /** The file's bytes now; a live file (`read`) makes them on each open. */
+  /** The file's bytes now; a live file (`read`) makes them each time it is read from the start. */
   bytes() { return this.data.subarray(0, this.size); }
   resize(n) {
     if (n > this.data.length) {
@@ -86,7 +86,7 @@ export class Files {
     this.changed(path, 'write');
     return node;
   }
-  /** A file whose text is made anew each time it is opened, like /proc. */
+  /** A file whose text is made anew each time it is read from the start, like /proc. */
   live(path, read) { this.write(path, '').read = read; }
   symlink(path, target) {
     const [dir, name] = this.parent(path);
@@ -134,6 +134,7 @@ export class Wasi {
     this.files = files;
     this.args = args;
     this.env = { ...env, PWD: cwd };
+    this.cwd = cwd;
     this.out = out ?? ((t, s) => (s === 2 ? console.warn : console.log)(t.replace(/\n$/, '')));
     this.input = input;
     this.fds = [{ std: 0 }, { std: 1 }, { std: 2 }, { node: files.root, path: '/', pre: '/' }];
@@ -147,7 +148,10 @@ export class Wasi {
   str(ptr, len) { return decoder.decode(this.bytes(ptr, len)); }
   at(fd, ptr, len) {
     const d = this.fds[fd];
-    const p = this.str(ptr, len);
+    const p = this.str(ptr, len).replace(/^(\.\/)+/, '');
+    // wasi-libc hands over '/a/b' and 'a/b' alike as 'a/b': a name the root has is meant from there, any other from the program's own folder.
+    const top = p.split('/', 1)[0];
+    if (d?.pre && this.cwd !== '/' && top && top !== '.' && !this.files.root.entries.has(top)) return Files.normal(this.cwd + '/' + p);
     return p.startsWith('/') ? Files.normal(p) : Files.normal((d?.path ?? '/') + '/' + p);
   }
   open(node, path, append) {
@@ -187,6 +191,7 @@ export class Wasi {
     this.view.setUint32(sizePtr, items.reduce((n, s) => n + encoder.encode(s).length + 1, 0), true);
   }
   readAt(d, iovs, count, pos) {
+    if (d.node.read && pos === 0) d.made = encoder.encode(d.node.read());
     const src = d.made ?? d.node.bytes();
     let done = 0;
     for (const [p, l] of this.gather(iovs, count)) {

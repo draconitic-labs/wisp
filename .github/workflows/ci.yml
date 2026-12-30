@@ -57,6 +57,7 @@ jobs:
           cargo wisp web --port 8123 &
           until curl -sf http://127.0.0.1:8123/app.wasm -o /dev/null; do sleep 1; done
           google-chrome --headless=new --use-angle=swiftshader --enable-unsafe-swiftshader --window-size=800,600 --virtual-time-budget=15000 --screenshot=shot.png http://127.0.0.1:8123/
+          sudo apt-get install -y -qq imagemagick > /dev/null
           colors=$(convert shot.png -unique-colors -format %w info:)
           echo "$colors colours on the page"
           test "$colors" -gt 30

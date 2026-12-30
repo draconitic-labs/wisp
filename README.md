@@ -2,7 +2,9 @@
 
 wisp is a Rust framework for native desktop apps on Linux, Windows and macOS. The same Rust program handles input, lays out widgets and draws the window on the CPU. It also runs in a web page, and on a Linux screen with no desktop. The crate has no dependencies and needs no browser or WebView: `cargo tree` prints your app and wisp, and ends there.
 
-![The widget gallery](docs/gallery-light.png)
+![A coffee roaster's panel, with a temperature curve, beans turning in a drum, and sliders for gas and air](docs/roaster.png)
+
+[Try this panel in your browser](https://draconitic.com/wisp/), or run it here with `cargo run --release --example roaster`.
 
 ## Start an app
 
@@ -20,6 +22,8 @@ The web build needs the `wasm32-wasip1` target (`rustup target add wasm32-wasip1
 
 ## Examples
 
+![The widget gallery](docs/gallery-light.png)
+
 From the repository root, run the counter for a small working app, or open the gallery to try the widgets. The last two commands write images without opening a window.
 
 ```sh
@@ -27,6 +31,7 @@ cargo run --release --example gallery     # every widget
 cargo run --release --example todo        # timers, background I/O, 2 windows, shortcuts
 cargo run --release --example desktop     # notifications, file dialogs, links
 cargo run --release --example counter     # the smallest app
+cargo run --release --example roaster     # a machine's panel: a live chart, sliders, a layout for phones
 cargo run --release --example shell_surfaces # Wayland: a panel with a popup; `-- --lock` locks the session
 cargo run --release --example raster_demo # the 2D renderer on its own, to a PNG
 cargo run --release --example gallery -- --png out.png   # render offscreen
@@ -243,10 +248,10 @@ About 2,000 of the roughly 43,000 lines are generated tables. Unsafe Rust is con
 - **Windows.** Testing included Wine 11 and GitHub's Windows Server 2025 runner. A [.NET UI Automation client](ci/uia.cs) reads and controls a running app.
 - **macOS.** The [CI test](ci/macos.sh) runs on Apple silicon with macOS 26. It posts input through Core Graphics and exercises windows, keys, dead keys, the clipboard, drag and drop in both directions, accessibility and the open and save panels.
 
-- **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch.
+- **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch, and Firefox with a mouse.
 - **Bare screens.** Tests covered QEMU with a mouse, a keyboard, a multi-touch screen, and a program that was the whole machine.
 
-Testing has yet to cover Firefox, Safari, a bare screen on real hardware, Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
+Testing has yet to cover Safari, a bare screen on real hardware, Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
 
 ### Text and accessibility limits
 

@@ -123,6 +123,35 @@ A list from data is a `Vec` of elements: `column(items.iter().map(row_for).colle
 If rows can be removed or reordered, give each one `.key(id)`, so a text
 field's caret stays with its row.
 
+To lay a narrow window out differently, as a phone needs, keep its width.
+`on_resize` hears the size when a window opens and whenever it changes:
+
+```rust
+use wisp::prelude::*;
+
+struct Notes { narrow: bool }
+
+#[derive(Clone)]
+enum Msg { Narrow(bool) }
+
+impl App for Notes {
+    type Message = Msg;
+
+    fn on_resize(&mut self, _window: WindowId, size: Size) -> Option<Msg> {
+        Some(Msg::Narrow(size.w < 600.0))
+    }
+
+    fn update(&mut self, Msg::Narrow(narrow): Msg, _cx: &mut Ctx<Msg>) {
+        self.narrow = narrow;
+    }
+
+    fn view(&self, _window: WindowId) -> Element<Msg> {
+        let (list, note) = (text("All notes"), text("This note"));
+        if self.narrow { col![list, note].into() } else { row![list, note].into() }
+    }
+}
+```
+
 ## How do I do something slow without freezing the window?
 
 Hand it to `cx.spawn`. It runs on another thread, and what it returns arrives
@@ -325,6 +354,16 @@ The same program, compiled to WebAssembly, at <http://localhost:8080>. With
 `--out folder` you get the files to upload anywhere. Phones work too: taps,
 scrolling with a finger, the on-screen keyboard.
 
+For a page of your own, take the files and start the program in any element:
+
+```js
+import { run } from './page.js';
+run('app.wasm', { into: document.querySelector('#demo'), fonts: ['Inter-Regular.ttf'] });
+```
+
+There it leaves the wheel to the page until someone clicks it. The top of
+[`page.js`](../web/page.js) lists the rest of the options.
+
 A page has no threads, so `cx.spawn` runs its work between frames, and no file
 dialogs: people drop files on the page, and the app reads them with `std::fs`.
 
@@ -340,6 +379,19 @@ The user needs to be in the groups `video` and `input`.
 It can also be the only program on the machine. [`machine/`](../machine) puts a
 wisp program and a Linux kernel into one file that a PC starts from its
 firmware: no distribution, no init system, no shell.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+machine/build.sh linux-6.18 target/x86_64-unknown-linux-musl/release/hello fonts hello.efi
+qemu-system-x86_64 -enable-kvm -m 256 -vga virtio -kernel hello.efi
+```
+
+`linux-6.18` is the kernel's source, unpacked from [kernel.org](https://kernel.org),
+and `machine` and `fonts` are the folders of those names in this repository.
+For a PC, copy `hello.efi` to a FAT-formatted USB stick as
+`EFI/BOOT/BOOTX64.EFI`. This has run in QEMU; no one has reported on a real
+machine yet.
 
 ## What should I not use it for?
 

@@ -390,8 +390,9 @@ qemu-system-x86_64 -enable-kvm -m 256 -vga virtio -kernel hello.efi
 `linux-6.18` is the kernel's source, unpacked from [kernel.org](https://kernel.org),
 and `machine` and `fonts` are the folders of those names in this repository.
 For a PC, copy `hello.efi` to a FAT-formatted USB stick as
-`EFI/BOOT/BOOTX64.EFI`. This has run in QEMU; no one has reported on a real
-machine yet.
+`EFI/BOOT/BOOTX64.EFI`. Ctrl+Alt+Backspace closes the program, and the machine
+switches off. This has run in QEMU, with 48 MB of memory and up, and not yet on
+a real machine.
 
 ## What should I not use it for?
 

@@ -183,18 +183,32 @@ The runtime supports light and dark themes.
 
 ## Measured
 
-The figures below come from release builds on x86_64 Linux with Rust 1.96 on 7 December 2026. The on-screen measurements are medians of 11 starts in a headless sway session. Set `WISP_STATS=1` to print frame timings and the number of pixels redrawn.
+The figures below come from release builds on x86_64 Linux with Rust 1.96: the sizes on 30 December 2026, the rest on 7 December. The on-screen measurements are medians of 11 starts in a headless sway session. Set `WISP_STATS=1` to print frame timings and the number of pixels redrawn.
 
 | Measurement | Result |
 |---|---|
-| Binary size, `examples/counter` | 1.28 MiB (`--release`), 1.13 MiB (`--profile tiny`) |
-| Binary size, `examples/gallery` (every widget) | 1.39 MiB, 1.21 MiB tiny |
-| Binary size, `examples/desktop` (with D-Bus) | 1.35 MiB, 1.19 MiB tiny |
+| Binary size, `examples/counter` | 1.54 MiB (`--release`), 1.33 MiB (`--profile tiny`) |
+| Binary size, `examples/gallery` (every widget) | 1.65 MiB, 1.42 MiB tiny |
+| Binary size, `examples/desktop` (with D-Bus) | 1.57 MiB, 1.36 MiB tiny |
 | Process start to first frame presented | 2.8 ms counter, 9.6 ms gallery |
 | Resident memory | 10.6 MiB counter (320×240), 15.4 MiB gallery (980×760) |
 | Idle (counter, 5 s) | 0 CPU ticks, 0 context switches |
 | Animated spinner in the gallery | redraws 320–380 px per frame (just its box), 0.03 ms per frame |
 | Full repaint, gallery at 980×760 | about 4.3 ms on one core (`gallery --bench`) |
+
+### The same app in other toolkits
+
+A small to-do list, written once with each and built from nothing on GitHub's four-core Linux runners on 30 December 2026. Build times are the median of at least three runs. [The programs and the script](https://github.com/draconitic-labs/wisp/tree/compare/compare) are on the `compare` branch, with what to know when reading the numbers.
+
+| | Crates compiled | First release build | Program |
+|---|---|---|---|
+| wisp | 1 | 32 s | 1.7 MB |
+| iced 0.14 | 243 | 2 min 56 s | 11.1 MB |
+| Tauri 2 | 253 | 2 min 05 s | 4.7 MB, and the system's WebKitGTK |
+| egui 0.38 | 281 | 3 min 47 s | 15.3 MB |
+| Slint 1.19 | 348 | 3 min 40 s | 17.6 MB |
+
+The others do things wisp doesn't. egui, iced and Slint draw on the GPU, and Tauri has a whole web engine.
 
 ## Environment variables
 
@@ -206,7 +220,7 @@ The figures below come from release builds on x86_64 Linux with Rust 1.96 on 7 D
 | `WISP_OUTPUT=HDMI-A-1` | Bare screen: which monitor to use. The default is the first one connected. |
 | `WISP_KEYMAP=/path/us.xkb` | Bare screen: keyboard layout, as `xkbcomp` writes it. The default is US. |
 | `WISP_FONT=/path/font.ttf` | Main UI font |
-| `WISP_FONT_FAMILY="Noto Sans"` | UI font family, found by file name (`NotoSans-Regular.ttf`, `-Medium`, `-SemiBold`, `-Bold`) |
+| `WISP_FONT_FAMILY="Noto Sans"` | UI font family, found by file name (`NotoSans-Regular.ttf`, `-Medium`, `-SemiBold`, `-Bold`, or `NotoSans[wght].ttf`) |
 | `WISP_MONO_FAMILY=Hack` | Monospace family, found the same way |
 | `WISP_FONT_DIR=/path` | Extra directory to search for fonts |
 | `WISP_STATS=1` | Print per-frame timings |
@@ -247,11 +261,10 @@ About 2,000 of the roughly 43,000 lines are generated tables. Unsafe Rust is con
 - **Linux.** Manual tests covered sway and X11 under Xvfb, Orca and pyatspi, IBus, a Wayland test input method and drag and drop with a GTK app. The counter also ran on KWin.
 - **Windows.** Testing included Wine 11 and GitHub's Windows Server 2025 runner. A [.NET UI Automation client](ci/uia.cs) reads and controls a running app.
 - **macOS.** The [CI test](ci/macos.sh) runs on Apple silicon with macOS 26. It posts input through Core Graphics and exercises windows, keys, dead keys, the clipboard, drag and drop in both directions, accessibility and the open and save panels.
+- **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch, and Firefox and WebKitGTK with a mouse.
+- **Bare screens.** Tests covered QEMU with a mouse, a keyboard, a multi-touch screen, and a program that was the whole machine, started from its kernel file and from a disk under UEFI, with as little as 48 MB of memory.
 
-- **Web pages.** Tests covered Chrome with a mouse, a keyboard and emulated touch, and Firefox with a mouse.
-- **Bare screens.** Tests covered QEMU with a mouse, a keyboard, a multi-touch screen, and a program that was the whole machine.
-
-Testing has yet to cover Safari, a bare screen on real hardware, Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
+Testing has yet to cover Safari on a Mac or an iPhone, a bare screen on real hardware, Narrator, NVDA, VoiceOver, real input methods on Windows and macOS, Intel Macs or Windows on Arm.
 
 ### Text and accessibility limits
 

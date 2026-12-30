@@ -14,7 +14,8 @@ use wisp::render::path::{LineCap, Path};
 /// Roast seconds in one real second.
 const SPEED: f32 = 10.0;
 const TICK: Duration = Duration::from_millis(33);
-/// Roast seconds between points of the curve.
+/// Roast seconds the model goes at a time, and between points of the curve.
+const DT: f32 = 0.1;
 const STEP: f32 = 2.0;
 /// The chart's edges: minutes across, degrees up.
 const MINUTES: f32 = 14.0;
@@ -35,7 +36,7 @@ const RATE: Color = Color::hex(0x86b9dd);
 /// Beans, drum air and probe. Rates are per roast second.
 #[derive(Clone, Copy)]
 struct Roast {
-    time: f32,
+    steps: u32,
     drum: f32,
     bean: f32,
     probe: f32,
@@ -44,10 +45,16 @@ struct Roast {
 
 impl Roast {
     fn new() -> Roast {
-        Roast { time: 0.0, drum: 205.0, bean: 25.0, probe: 205.0, water: 11.0 }
+        Roast { steps: 0, drum: 205.0, bean: 25.0, probe: 205.0, water: 11.0 }
     }
 
-    fn step(&mut self, dt: f32, gas: f32, air: f32) {
+    fn time(&self) -> f32 {
+        self.steps as f32 * DT
+    }
+
+    /// Goes one step, and says whether a point of the curve is due.
+    fn step(&mut self, gas: f32, air: f32) -> bool {
+        let dt = DT;
         let Roast { drum, bean, .. } = *self;
         let dried = self.water * (bean - 60.0).max(0.0) * 1.72e-5;
         // Cracking beans give a little heat back.
@@ -57,7 +64,8 @@ impl Roast {
         // The probe sits in metal, so it reads late.
         self.probe += dt * (self.bean - self.probe) / 36.0;
         self.water -= dt * dried;
-        self.time += dt;
+        self.steps += 1;
+        self.steps % (STEP / DT) as u32 == 0
     }
 }
 
@@ -71,10 +79,11 @@ fn recipe(t: f32) -> (f32, f32) {
 fn profile() -> Vec<f32> {
     let mut r = Roast::new();
     let mut out = vec![r.probe];
-    while r.time < RECIPE_ENDS {
-        let (gas, air) = recipe(r.time);
-        r.step(STEP, gas, air);
-        out.push(r.probe);
+    while r.time() < RECIPE_ENDS {
+        let (gas, air) = recipe(r.time());
+        if r.step(gas, air) {
+            out.push(r.probe);
+        }
     }
     out
 }
@@ -110,21 +119,20 @@ impl Panel {
     }
 
     fn tick(&mut self) {
-        let until = self.roast.time + SPEED * TICK.as_secs_f32();
-        while self.roast.time < until {
+        let until = self.roast.time() + SPEED * TICK.as_secs_f32();
+        while self.roast.time() < until {
             if !self.by_hand {
-                (self.gas, self.air) = recipe(self.roast.time);
+                (self.gas, self.air) = recipe(self.roast.time());
             }
-            self.roast.step(0.11, self.gas, self.air);
-            if self.roast.time >= self.curve.len() as f32 * STEP {
+            if self.roast.step(self.gas, self.air) {
                 self.curve.push(self.roast.probe);
             }
         }
-        if self.cracked.is_none() && self.roast.probe > CRACK && self.roast.time > 120.0 {
-            self.cracked = Some(self.roast.time);
+        if self.cracked.is_none() && self.roast.probe > CRACK && self.roast.time() > 120.0 {
+            self.cracked = Some(self.roast.time());
         }
-        let finished = if self.by_hand { self.roast.time > MINUTES * 60.0 } else { self.roast.time > RECIPE_ENDS };
-        self.done = finished || (self.roast.probe > HOT && self.roast.time > 120.0);
+        let finished = if self.by_hand { self.roast.time() > MINUTES * 60.0 } else { self.roast.time() > RECIPE_ENDS };
+        self.done = finished || (self.roast.probe > HOT && self.roast.time() > 120.0);
     }
 
     /// Degrees a minute, over the last half minute.
@@ -143,7 +151,7 @@ impl Panel {
         let Some(cracked) = self.cracked else {
             return ("Grassy", "They never cracked. Give them more gas.".into());
         };
-        let after = 100.0 * (self.roast.time - cracked) / self.roast.time;
+        let after = 100.0 * (self.roast.time() - cracked) / self.roast.time();
         let name = match self.roast.probe {
             t if t > 234.0 => "Burnt",
             t if t > 224.0 => "Dark",
@@ -151,7 +159,7 @@ impl Panel {
             t if t > 206.0 => "Medium",
             _ => "Light",
         };
-        (name, format!("{:.1}° from the recipe on average, {after:.0}% of the time after the crack", self.off()))
+        (name, format!("{:.1}° off the recipe on average. {after:.0}% of the roast came after the crack.", self.off()))
     }
 }
 
@@ -206,19 +214,19 @@ fn drum(time: f32, temperature: f32, turning: bool) -> impl Fn(&mut wisp::ui::Pa
         for i in 0..46 {
             // A spread that looks like chance and never changes.
             let chance = |k: f32| (i as f32 * k).fract();
-            let depth = r * (0.45 + 0.37 * chance(0.618));
-            let (from, to) = (1.62 * PI, 2.22 * PI);
+            let depth = r * (0.36 + 0.46 * chance(0.618));
+            let (from, to) = (1.36 * PI, 2.16 * PI);
             let (at, spin) = if turning {
                 let phase = (turn * (0.42 + 0.1 * chance(0.37)) + chance(0.754)).fract();
-                if phase < 0.62 {
-                    let a = from + (to - from) * phase / 0.62;
+                if phase < 0.68 {
+                    let a = from + (to - from) * phase / 0.68;
                     (Point::new(a.cos() * depth, -a.sin() * depth), a * 2.0 + i as f32)
                 } else {
                     // Off the wall: across and down, as anything thrown.
-                    let f = (phase - 0.62) / 0.38;
+                    let f = (phase - 0.68) / 0.32;
                     let (x0, y0) = (to.cos() * depth, -to.sin() * depth);
                     let (x1, y1) = (from.cos() * depth, -from.sin() * depth);
-                    let y = y0 + (y1 - y0) * f - r * 0.75 * f * (1.0 - f);
+                    let y = y0 + (y1 - y0) * f - r * 0.55 * f * (1.0 - f);
                     (Point::new(x0 + (x1 - x0) * f, y), i as f32 + f * 7.0)
                 }
             } else {
@@ -267,7 +275,7 @@ impl Panel {
             out
         };
         let mut temperature: Vec<_> = self.curve.iter().enumerate().map(|(i, d)| (x(i as f32 * STEP), y(*d))).collect();
-        temperature.push((x(self.roast.time), y(self.roast.probe)));
+        temperature.push((x(self.roast.time()), y(self.roast.probe)));
         let head = *temperature.last().unwrap();
         let temperature = pieces(temperature);
         // The first minutes are the probe cooling down, not the beans.
@@ -305,20 +313,20 @@ impl Panel {
         }
         if let Some(x) = cracked {
             let label = format!("First crack {}", clock(self.cracked.unwrap_or_default()));
-            layers = layers.push(at((x - 116.0).max(left), 2.0, text(label).size(12.0).color(INK)));
+            layers = layers.push(at((x - 94.0).max(left), 2.0, text(label).size(12.0).color(INK)));
         }
         if self.curve.len() > 80 {
-            layers = layers.push(at(x(190.0), y_rate(self.rate(80)) - 26.0, text("degrees a minute").size(12.0).color(RATE)));
+            layers = layers.push(at(x(150.0), y(COOL) - 24.0, text("degrees a minute").size(12.0).color(RATE)));
         }
         layers.into()
     }
 
     fn readings(&self, big: f32) -> Element<Msg> {
-        let rate = if self.roast.time > 110.0 { format!("{:+.1}° a minute", self.rate(self.curve.len() - 1)) } else { "Beans in".into() };
+        let rate = if self.roast.time() > 110.0 { format!("{:+.1}° a minute", self.rate(self.curve.len() - 1)) } else { "Beans in".into() };
         col![
             text(format!("{:.0} °C", self.roast.probe)).size(big).bold().color(BEAN).no_wrap(),
             text(rate).size(16.0).color(RATE).no_wrap(),
-            text(clock(self.roast.time)).size(16.0).color(INK).no_wrap(),
+            text(clock(self.roast.time())).size(16.0).color(INK).no_wrap(),
         ]
         .gap(4.0)
         .into()
@@ -338,7 +346,7 @@ impl Panel {
             .el()
             .fill_width()
         };
-        let hint = if self.by_hand { "Yours now. Stay on the dashed line." } else { "Following the recipe. Move the gas to take over." };
+        let hint = if self.by_hand { "Yours now. Stay on the dashed line." } else { "Move the gas to take over." };
         col![
             dial("Gas", self.gas, Msg::Gas),
             dial("Air", self.air, Msg::Air),
@@ -386,7 +394,7 @@ impl App for Panel {
 
     fn view(&self, _: WindowId) -> Element<Msg> {
         let Size { w, h } = self.room;
-        let glass = |size: f32| canvas(drum(self.roast.time, self.roast.bean, !self.done)).size_px(size, size).access_label("Beans turning in the drum");
+        let glass = |size: f32| canvas(drum(self.roast.time(), self.roast.bean, !self.done)).size_px(size, size).access_label("Beans turning in the drum");
         if w < 720.0 {
             let pad = 16.0;
             let glass_size = (h * 0.2).clamp(72.0, 132.0);
@@ -395,7 +403,7 @@ impl App for Panel {
             return scroll(col![top, self.chart(w - 2.0 * pad, chart), self.controls()].gap(14.0).padding(pad)).fill();
         }
         let (pad, side) = (24.0, 264.0);
-        let glass_size = (h - 2.0 * pad - 370.0).clamp(96.0, 220.0);
+        let glass_size = (h - 2.0 * pad - 436.0).clamp(96.0, 220.0);
         let panel = col![glass(glass_size), self.readings(44.0), spacer(), self.controls()].gap(16.0).el().width(side).height(h - 2.0 * pad);
         row![self.chart(w - 2.0 * pad - side - 32.0, h - 2.0 * pad), panel].gap(32.0).align(Align::Start).padding(pad).el().fill()
     }
@@ -409,7 +417,7 @@ pub fn main() -> std::io::Result<()> {
         let mut number = |or: f32| args.next().and_then(|a| a.parse().ok()).unwrap_or(or);
         let (seconds, w, h) = (number(640.0), number(1000.0), number(640.0));
         let mut panel = Headless::new(Panel::new(), WindowOptions::new("Roaster").size(w, h), 2.0);
-        while panel.app().roast.time < seconds && !panel.app().done {
+        while panel.app().roast.time() < seconds && !panel.app().done {
             panel.send(Msg::Tick);
         }
         return panel.save_png(WindowId::MAIN, path);
@@ -431,7 +439,7 @@ mod tests {
         assert!((60.0..110.0).contains(&turned), "turning point {turned}");
         assert!((480.0..620.0).contains(&p.cracked.unwrap()), "crack at {:?}", p.cracked);
         assert_eq!(p.verdict().0, "Medium");
-        assert!(p.off() < 1.5, "{}", p.off());
+        assert!(p.off() < 0.1, "{}", p.off());
     }
 
     #[test]

@@ -35,6 +35,8 @@ jobs:
         run: |
           rustup target add wasm32-wasip1
           cargo clippy --locked --target wasm32-wasip1 --lib --examples -- -D warnings
+      - name: A build with no network and nothing fetched before
+        run: sudo unshare --net sudo -u "$USER" env CARGO_HOME="$(mktemp -d)" PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_TARGET_DIR="$RUNNER_TEMP/offline" cargo build --locked --example counter
       - name: The package under its first name
         run: cargo check --manifest-path compat/Cargo.toml
       - name: An app from the template, for the desktop and the web

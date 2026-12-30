@@ -15,6 +15,7 @@ macro_rules! programs {
 
 programs! {
     counter start_counter "../../../examples/counter.rs";
+    roaster start_roaster "../../../examples/roaster.rs";
     gallery start_gallery "../../../examples/gallery.rs";
     todo start_todo "../../../examples/todo.rs";
 }

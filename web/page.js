@@ -23,8 +23,11 @@ const REST = '\u200b';
  * `fonts` are addresses of font files; Inter and Noto Sans are found by name.
  * `files` maps paths to addresses the program can then read with std::fs.
  * With `float` the first window has wisp's title bar too, and can be moved.
+ * `scroll: 'page'` leaves the wheel and up-and-down swipes to the page, for a
+ * program with nothing of its own to scroll. `start` names the function to
+ * call in a module that holds several programs.
  */
-export async function run(program, { into = document.body, fonts = [], files = {}, env = {}, args, focus = into === document.body, float = false, onexit, title } = {}) {
+export async function run(program, { into = document.body, fonts = [], files = {}, env = {}, args, focus = into === document.body, float = false, scroll, start, onexit, title } = {}) {
   const disk = new Files();
   const load = async (url, path) => {
     const r = await fetch(url);
@@ -44,14 +47,15 @@ export async function run(program, { into = document.body, fonts = [], files = {
     ...Object.entries(files).map(([path, url]) => load(url, path)),
   ]);
 
-  const stage = new Stage(into, disk, { float, onexit, title });
-  stage.program = await Program.start({ module, files: disk, env: { HOME: '/home/user', ...env }, args, host: stage });
+  const stage = new Stage(into, disk, { float, scroll, onexit, title });
+  stage.program = await Program.start({ module, files: disk, env: { HOME: '/home/user', ...env }, args, start, host: stage });
   if (focus) stage.keys.focus({ preventScroll: true });
   return stage.program;
 }
 
 class Stage {
-  constructor(into, files, { float, onexit, title }) {
+  constructor(into, files, { float, scroll, onexit, title }) {
+    this.leaves = scroll === 'page';
     this.float = float;
     this.into = into;
     this.files = files;
@@ -118,7 +122,7 @@ class Stage {
 
   // In a page with more than the program on it, the wheel and a finger
   // scroll the page until the program has been clicked.
-  get busy() { return this.into === document.body || document.activeElement === this.keys; }
+  get busy() { return !this.leaves && (this.into === document.body || document.activeElement === this.keys); }
   takesWheel() { return this.busy; }
   gestures() { for (const w of this.windows) w.canvas.style.touchAction = this.busy ? 'none' : 'pan-y'; }
 

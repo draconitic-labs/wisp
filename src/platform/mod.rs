@@ -347,7 +347,13 @@ pub trait Backend {
     fn wait(&mut self, timeout: Option<Duration>, out: &mut Vec<PlatformEvent>) -> std::io::Result<()>;
     fn waker(&self) -> Waker;
     fn clipboard_set(&mut self, text: String);
+    /// The clipboard's text. May wait for the application that has it.
     fn clipboard_get(&mut self) -> Option<String>;
+    /// The clipboard's text for window `w`'s focused field. `None`: there is
+    /// none, or its owner is slow and the text comes as `ImeEvent::Commit`.
+    fn clipboard_paste(&mut self, _w: Handle) -> Option<String> {
+        self.clipboard_get()
+    }
     /// 0 while no assistive technology wants to know what the windows
     /// show; the runtime then builds no accessibility trees. Another
     /// number than before asks for every window's tree again.

@@ -204,11 +204,14 @@ struct Win<M> {
     tip_sent: Option<TooltipInfo>,
 }
 
-struct BackendClipboard<'a>(&'a mut dyn Backend);
+struct BackendClipboard<'a>(&'a mut dyn Backend, Handle);
 
 impl Clipboard for BackendClipboard<'_> {
     fn get(&mut self) -> Option<String> {
         self.0.clipboard_get()
+    }
+    fn paste(&mut self) -> Option<String> {
+        self.0.clipboard_paste(self.1)
     }
 }
 
@@ -230,11 +233,11 @@ pub(crate) struct Core<A: App> {
     widget_timers: HashMap<TimerKey, Instant>,
     /// The accessibility session the windows were last described to.
     access_session: u32,
+    /// The longest step of this turn of the event loop, if one was long.
+    slowest: Option<(Duration, &'static str, String)>,
 }
 
 impl<A: App> Core<A> {
-    /// The longest step of this turn of the event loop, if one was long.
-    slowest: Option<(Duration, &'static str, String)>,
     fn new(app: A, fonts: Fonts, waker: Waker) -> Self {
         let theme = app.theme();
         Core {
@@ -250,9 +253,6 @@ impl<A: App> Core<A> {
             app_timers: Vec::new(),
             widget_timers: HashMap::new(),
             access_session: 0,
-        }
-    }
-
             slowest: None,
         }
     }
@@ -262,6 +262,9 @@ impl<A: App> Core<A> {
         let d = since.elapsed();
         if d >= SLOW_STEP && self.slowest.as_ref().is_none_or(|s| s.0 < d) {
             self.slowest = Some((d, what, self.wins[i].title.clone()));
+        }
+    }
+
     fn init(&mut self, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
         if let Some(opts) = first {
             self.open_window(WindowId::MAIN, opts, backend)?;
@@ -451,23 +454,23 @@ impl<A: App> Core<A> {
                 w.full_redraw = true;
             }
             if self.wins[i].needs_rebuild {
+                let t = Instant::now();
                 self.rebuild(i);
+                self.took(t, "view", i);
             }
             let w = &mut self.wins[i];
-                let t = Instant::now();
             if !w.configured {
-                self.took(t, "view", i);
                 continue;
             }
             let t0 = Instant::now();
             if w.tree.needs_layout {
                 w.tree.layout(&mut self.fonts, &self.theme);
             }
+            self.took(t0, "layout", i);
+            let w = &mut self.wins[i];
             for (d, id, token) in std::mem::take(&mut w.tree.requests.timers) {
                 self.widget_timers.insert(TimerKey(w.id, id, token), Instant::now() + d);
             }
-            self.took(t0, "layout", i);
-            let w = &mut self.wins[i];
             if !(w.tree.needs_paint || w.full_redraw) || !backend.can_present(w.handle) {
                 continue;
             }
@@ -515,10 +518,10 @@ impl<A: App> Core<A> {
             if anim {
                 backend.request_frame(w.handle);
             }
+            self.took(t1, "drawing", i);
         }
         // Assistive technology sees what was just painted; one that has just
         // begun to listen sees every window. A tree not yet laid out has no
-            self.took(t1, "drawing", i);
         // widget ids; it is sent once it is painted.
         let session = backend.access_session();
         let fresh = session != self.access_session;
@@ -635,7 +638,7 @@ impl<A: App> Core<A> {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let msgs = {
                     let w = &mut self.wins[i];
-                    let mut clip = BackendClipboard(backend);
+                    let mut clip = BackendClipboard(backend, h);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.access_action(id, action, &mut env)
                 };
@@ -646,7 +649,7 @@ impl<A: App> Core<A> {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let (msgs, accept) = {
                     let w = &mut self.wins[i];
-                    let mut clip = BackendClipboard(backend);
+                    let mut clip = BackendClipboard(backend, h);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.drag_over(pos, kind, &mut env)
                 };
@@ -658,7 +661,7 @@ impl<A: App> Core<A> {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let msgs = {
                     let w = &mut self.wins[i];
-                    let mut clip = BackendClipboard(backend);
+                    let mut clip = BackendClipboard(backend, h);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     match ev {
                         PlatformEvent::Drop(_, pos, data) => w.tree.drop_data(pos, data, &mut env),
@@ -673,7 +676,7 @@ impl<A: App> Core<A> {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let msgs = {
                     let w = &mut self.wins[i];
-                    let mut clip = BackendClipboard(backend);
+                    let mut clip = BackendClipboard(backend, h);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.ime(ev, &mut env)
                 };
@@ -684,7 +687,7 @@ impl<A: App> Core<A> {
                 let Some(i) = self.win_by_handle(h) else { return };
                 let (msgs, handled) = {
                     let w = &mut self.wins[i];
-                    let mut clip = BackendClipboard(backend);
+                    let mut clip = BackendClipboard(backend, h);
                     let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                     w.tree.key(ke.clone(), &mut env)
                 };
@@ -705,7 +708,7 @@ impl<A: App> Core<A> {
         let Some(i) = self.win_by_handle(h) else { return };
         let msgs = {
             let w = &mut self.wins[i];
-            let mut clip = BackendClipboard(backend);
+            let mut clip = BackendClipboard(backend, h);
             let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
             w.tree.pointer(pe, &mut env)
         };
@@ -749,7 +752,7 @@ impl<A: App> Core<A> {
             let Some(i) = self.wins.iter().position(|w| w.id == k.0) else { continue };
             let msgs = {
                 let w = &mut self.wins[i];
-                let mut clip = BackendClipboard(backend);
+                let mut clip = BackendClipboard(backend, w.handle);
                 let mut env = Env { fonts: &mut self.fonts, theme: &self.theme, clipboard: &mut clip };
                 w.tree.timer(k.1, k.2, &mut env)
             };
@@ -814,9 +817,6 @@ pub fn run_until_quit_with<A: App>(app: A, backend: &mut dyn Backend) -> std::io
 /// A turn of the event loop this long is reported on stderr: the app looked
 /// frozen, and its display server may have given up on it.
 const SLOW_TURN: Duration = Duration::from_millis(300);
-
-/// The event loop. With a first window it ends when the last window closes;
-/// without one, only on [`Ctx::quit`].
 /// A step this long is named in that report.
 const SLOW_STEP: Duration = Duration::from_millis(100);
 
@@ -830,6 +830,9 @@ fn report(busy: Duration, step: Duration, slowest: Option<(Duration, &str, Strin
     }
     s + &format!("; ran {} ms, waited {}, preempted {}, page-ins {})", used.cpu.as_millis(), used.waits, used.preempted, used.page_ins)
 }
+
+/// The event loop. With a first window it ends when the last window closes;
+/// without one, only on [`Ctx::quit`].
 fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Backend) -> std::io::Result<()> {
     let fonts = Fonts::system();
     if !fonts.has_fonts() {
@@ -841,10 +844,10 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
     let mut events = Vec::new();
     let mut woke = Instant::now();
     let mut stepped = woke;
+    let mut before = Usage::now();
     loop {
         core.process_commands(backend);
         if core.quit || (core.wins.is_empty() && !until_quit) {
-    let mut before = Usage::now();
             return Ok(());
         }
         core.update_windows(backend);
@@ -868,13 +871,13 @@ fn run_loop<A: App>(app: A, first: Option<WindowOptions>, backend: &mut dyn Back
             };
             eprintln!("{}", report(busy, stepped - woke, core.slowest.take(), used));
         }
+        core.slowest = None;
         backend.wait(timeout, &mut events)?;
         woke = Instant::now();
+        before = Usage::now();
         let batch = std::mem::take(&mut events);
-        core.slowest = None;
         core.step(backend, batch);
         stepped = Instant::now();
-        before = Usage::now();
     }
 }
 

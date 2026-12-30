@@ -374,21 +374,22 @@ pub fn map_system_file(path: &std::path::Path) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
-/// Read everything from a non-blocking fd until EOF, waiting up to `timeout`.
-pub fn read_all_timeout(fd: &OwnedFd, timeout: std::time::Duration, limit: usize) -> io::Result<Vec<u8>> {
+/// Read everything from an fd into `out` until EOF, waiting up to `timeout`.
+/// What came before an error stays in `out`, so a read that ran out of time
+/// can go on.
+pub fn read_all_timeout(fd: &OwnedFd, timeout: std::time::Duration, limit: usize, out: &mut Vec<u8>) -> io::Result<()> {
     use std::io::Read;
     let deadline = std::time::Instant::now() + timeout;
     set_nonblocking(fd, true)?;
     let mut file = std::fs::File::from(fd.try_clone()?);
-    let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         match file.read(&mut buf) {
-            Ok(0) => return Ok(out),
+            Ok(0) => return Ok(()),
             Ok(n) => {
                 out.extend_from_slice(&buf[..n]);
                 if out.len() > limit {
-                    return Ok(out);
+                    return Ok(());
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

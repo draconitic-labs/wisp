@@ -80,6 +80,9 @@ impl Backend for Linux {
     fn clipboard_get(&mut self) -> Option<String> {
         self.display.clipboard_get()
     }
+    fn clipboard_paste(&mut self, w: Handle) -> Option<String> {
+        self.display.clipboard_paste(w)
+    }
     fn access_session(&self) -> u32 {
         self.bridge.as_ref().map_or(0, |b| b.session())
     }

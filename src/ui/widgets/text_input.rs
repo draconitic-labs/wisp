@@ -650,7 +650,7 @@ impl<M> TextInput<M> {
                 true
             }
             Key::Char('v') if m.command() => {
-                if let Some(text) = cx.clipboard_get() {
+                if let Some(text) = cx.clipboard_paste() {
                     self.insert(cx, &text);
                 }
                 true

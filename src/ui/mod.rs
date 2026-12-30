@@ -458,6 +458,10 @@ impl PaintCx<'_> {
 /// Clipboard access available while handling events.
 pub trait Clipboard {
     fn get(&mut self) -> Option<String>;
+    /// As [`EventCx::clipboard_paste`].
+    fn paste(&mut self) -> Option<String> {
+        self.get()
+    }
 }
 
 /// No clipboard (headless use and tests).
@@ -537,8 +541,15 @@ impl<M> EventCx<'_, M> {
     pub fn clipboard_set(&mut self, text: String) {
         self.req.clipboard_set = Some(text);
     }
+    /// The clipboard's text. May wait for the application that has it.
     pub fn clipboard_get(&mut self) -> Option<String> {
         self.clipboard.get()
+    }
+    /// The clipboard's text to insert here. `None`: there is none, or the
+    /// application that has it is slow; the focused widget then gets the
+    /// text as [`ImeEvent::Commit`](crate::event::ImeEvent::Commit).
+    pub fn clipboard_paste(&mut self) -> Option<String> {
+        self.clipboard.paste()
     }
     /// Start dragging `data` out of this widget (during a pointer press).
     /// The widget gets `DragEvent::Ended` when it is dropped or cancelled.

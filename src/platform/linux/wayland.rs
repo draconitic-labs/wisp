@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- wire ---
@@ -262,6 +262,7 @@ struct OutputSlot {
 }
 
 /// A drag over one of the app's windows.
+#[derive(Clone, Copy)]
 struct DragIn {
     offer: u32,
     /// The serial of `enter`, which `accept` repeats.
@@ -272,6 +273,23 @@ struct DragIn {
     choice: Option<(DragKind, &'static str)>,
     accepted: bool,
 }
+
+/// What data from another application is for.
+#[derive(Clone, Copy)]
+enum For {
+    Drop(DragIn),
+    /// The focused field of a window.
+    Paste(Handle),
+}
+
+/// How long the interface waits for another application's data before a
+/// thread does. Keys typed right after a paste stay in order this way.
+const ANSWER_AT_ONCE: Duration = Duration::from_millis(30);
+
+/// How long the thread waits before the paste or drop comes to nothing.
+const TRANSFER: Duration = Duration::from_secs(10);
+
+const TRANSFER_MAX: usize = 64 << 20;
 
 /// Input method changes waiting for `zwp_text_input_v3.done`.
 #[derive(Default)]
@@ -382,6 +400,8 @@ pub struct Wayland {
     payload: Vec<u8>,
     wake_r: OwnedFd,
     wake_w: Arc<File>,
+    /// Data that came after [`ANSWER_AT_ONCE`]: for what, its type, and it.
+    late: Arc<Mutex<Vec<(For, &'static str, Option<Vec<u8>>)>>>,
     // Input.
     pointer: Option<u32>,
     keyboard: Option<u32>,
@@ -511,6 +531,7 @@ impl Wayland {
             payload: Vec::new(),
             wake_r,
             wake_w: Arc::new(File::from(wake_w)),
+            late: Arc::default(),
             pointer: None,
             keyboard: None,
             shape_device: None,
@@ -665,13 +686,24 @@ impl Wayland {
     /// Read what was dropped and hand it to the window.
     fn drop_in(&mut self) {
         let Some(d) = self.drag_in.take() else { return };
-        let data = match d.choice.filter(|_| d.accepted) {
+        match d.choice.filter(|_| d.accepted) {
             // The app's own drag (only it can be under way while the app
             // drags): no pipe to itself, which it could not answer.
-            Some(_) if self.drag_out.is_some() => self.drag_out.as_ref().map(|o| (*o.2).clone()),
-            Some((_, mime)) => self.receive(d.offer, mime).map(|b| dnd::decode(mime, &b)),
-            None => None,
-        };
+            Some(_) if self.drag_out.is_some() => {
+                let data = self.drag_out.as_ref().map(|o| (*o.2).clone());
+                self.dropped(d, data);
+            }
+            Some((_, mime)) => {
+                if let Some(b) = self.receive(d.offer, mime, For::Drop(d)) {
+                    self.dropped(d, b.map(|b| dnd::decode(mime, &b)));
+                }
+            }
+            None => self.dropped(d, None),
+        }
+    }
+
+    /// Ends the drop `d`, which brought `data`.
+    fn dropped(&mut self, d: DragIn, data: Option<DragData>) {
         if d.accepted && self.g.data_manager_v >= 3 {
             self.conn.send(d.offer, 3, &[]);
         }
@@ -685,13 +717,57 @@ impl Wayland {
         }
     }
 
-    /// An offer's data of type `mime`, read through a pipe.
-    fn receive(&mut self, offer: u32, mime: &str) -> Option<Vec<u8>> {
-        let (r, w) = sys::pipe().ok()?;
+    /// An offer's data of type `mime`, through a pipe. The other
+    /// application answers within a millisecond or so, unless it is busy or
+    /// hung: then `None`, a thread reads on, and [`Self::received`] gets
+    /// what came.
+    fn receive(&mut self, offer: u32, mime: &'static str, what: For) -> Option<Option<Vec<u8>>> {
+        let Ok(r) = self.ask(offer, mime) else { return Some(None) };
+        let mut data = Vec::new();
+        match sys::read_all_timeout(&r, ANSWER_AT_ONCE, TRANSFER_MAX, &mut data) {
+            Ok(()) => return Some(Some(data)),
+            Err(e) if e.kind() != io::ErrorKind::TimedOut => return Some(None),
+            Err(_) => {}
+        }
+        let (late, wake) = (self.late.clone(), self.waker());
+        let read = move || {
+            let ok = sys::read_all_timeout(&r, TRANSFER, TRANSFER_MAX, &mut data).is_ok();
+            late.lock().unwrap_or_else(|e| e.into_inner()).push((what, mime, ok.then_some(data)));
+            wake();
+        };
+        match std::thread::Builder::new().name("wisp-receive".into()).spawn(read) {
+            Ok(_) => None,
+            Err(_) => Some(None),
+        }
+    }
+
+    /// Asks for an offer's data of type `mime`: the pipe it will come through.
+    fn ask(&mut self, offer: u32, mime: &str) -> io::Result<OwnedFd> {
+        let (r, w) = sys::pipe()?;
         self.conn.send(offer, 1, &[Arg::S(mime), Arg::Fd(w.as_fd())]);
-        self.conn.flush().ok()?;
-        drop(w);
-        sys::read_all_timeout(&r, Duration::from_secs(2), 64 << 20).ok()
+        self.conn.flush()?;
+        Ok(r)
+    }
+
+    /// Hands on what the threads of [`Self::receive`] read.
+    fn received(&mut self) {
+        let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(|e| e.into_inner()));
+        for (what, mime, data) in late {
+            match (what, data) {
+                (For::Drop(d), data) => self.dropped(d, data.map(|b| dnd::decode(mime, &b))),
+                (For::Paste(w), Some(b)) => self.events.push(PlatformEvent::Ime(w, ImeEvent::Commit(String::from_utf8_lossy(&b).into_owned()))),
+                (For::Paste(_), None) => {}
+            }
+        }
+    }
+
+    /// The clipboard's offer from another application, and which of its
+    /// text types to ask for.
+    fn text_offer(&self) -> Option<(u32, &'static str)> {
+        let offer = self.selection_offer?;
+        let mimes = self.offer_mimes.get(&offer)?;
+        let mime = TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))?;
+        Some((offer, mime))
     }
 
     fn win_by_surface(&self, s: u32) -> Option<Handle> {
@@ -1934,6 +2010,7 @@ impl Backend for Wayland {
             if p[1].revents != 0 {
                 let mut buf = [0u8; 64];
                 while matches!(io::Read::read(&mut File::from(self.wake_r.try_clone()?), &mut buf), Ok(n) if n == buf.len()) {}
+                self.received();
             }
         }
         self.dispatch()?;
@@ -2015,10 +2092,18 @@ impl Backend for Wayland {
         if self.own_source.is_some() {
             return Some(self.own_text.to_string());
         }
-        let offer = self.selection_offer?;
-        let mimes = self.offer_mimes.get(&offer)?;
-        let mime = *TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))?;
-        let data = self.receive(offer, mime)?;
+        let (offer, mime) = self.text_offer()?;
+        let mut data = Vec::new();
+        sys::read_all_timeout(&self.ask(offer, mime).ok()?, Duration::from_secs(2), TRANSFER_MAX, &mut data).ok()?;
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+
+    fn clipboard_paste(&mut self, w: Handle) -> Option<String> {
+        if self.own_source.is_some() {
+            return Some(self.own_text.to_string());
+        }
+        let (offer, mime) = self.text_offer()?;
+        let data = self.receive(offer, mime, For::Paste(w))??;
         Some(String::from_utf8_lossy(&data).into_owned())
     }
 }
@@ -2031,10 +2116,11 @@ mod tests {
     use super::*;
     use crate::platform::LayerOptions;
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
 
     /// A request the fake compositor received: interface, opcode, payload.
     type Log = Arc<Mutex<Vec<(String, u16, Vec<u8>)>>>;
+    /// The file descriptors that came with them.
+    type Fds = Arc<Mutex<Vec<OwnedFd>>>;
 
     fn u(b: &[u8], i: usize) -> u32 {
         u32::from_ne_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
@@ -2061,8 +2147,7 @@ mod tests {
     /// Serves the registry, syncs and outputs, configures layer and lock
     /// surfaces, and logs every request. `refuse_lock` answers `lock` with
     /// `finished`.
-    fn fake_compositor(sock: UnixStream, log: Log, todo: mpsc::Receiver<Do>, refuse_lock: bool) {
-        use std::io::{Read, Write};
+    fn fake_compositor(sock: UnixStream, log: Log, fds: Fds, todo: mpsc::Receiver<Do>, refuse_lock: bool) {
         let globals = [("wl_compositor", 6), ("wl_shm", 1), ("xdg_wm_base", 6), ("wl_output", 4), ("zwlr_layer_shell_v1", 4), ("ext_session_lock_manager_v1", 1), ("wp_viewporter", 1)];
         let mut ifaces: HashMap<u32, String> = HashMap::from([(1, "wl_display".to_string())]);
         let mut sock = sock;
@@ -2079,11 +2164,13 @@ mod tests {
                 Err(_) => {}
             }
             let mut chunk = [0u8; 4096];
-            match sock.read(&mut chunk) {
+            let mut got = Vec::new();
+            match sys::recv_with_fds(sock.as_raw_fd(), &mut chunk, &mut got) {
                 Ok(0) => return,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
             }
+            fds.lock().unwrap().extend(got);
             while buf.len() >= 8 {
                 let size = (u(&buf, 1) >> 16) as usize;
                 if buf.len() < size {
@@ -2153,6 +2240,7 @@ mod tests {
     struct Fake {
         wl: Wayland,
         log: Log,
+        fds: Fds,
         todo: mpsc::Sender<Do>,
         server: Option<std::thread::JoinHandle<()>>,
     }
@@ -2162,10 +2250,11 @@ mod tests {
             let (a, b) = UnixStream::pair().unwrap();
             let log: Log = Arc::default();
             let (todo, rx) = mpsc::channel();
-            let l = log.clone();
-            let server = Some(std::thread::spawn(move || fake_compositor(b, l, rx, refuse_lock)));
+            let fds = Fds::default();
+            let (l, d) = (log.clone(), fds.clone());
+            let server = Some(std::thread::spawn(move || fake_compositor(b, l, d, rx, refuse_lock)));
             let wl = Wayland::start(Conn::new(a)).unwrap();
-            Fake { wl, log, todo, server }
+            Fake { wl, log, fds, todo, server }
         }
 
         fn requests(&self, iface: &str) -> Vec<(u16, Vec<u8>)> {
@@ -2381,6 +2470,64 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, PlatformEvent::LockFinished)), "{ev:?}");
         let ends: Vec<u16> = f.requests("ext_session_lock_v1").iter().map(|r| r.0).filter(|op| *op != 1).collect();
         assert_eq!(ends, [0], "destroy, since locked never came");
+    }
+
+    /// Another application's offer of text.
+    fn offer(f: &mut Fake) -> u32 {
+        let id = f.wl.new_id(Obj::DataOffer);
+        f.wl.offer_mimes.insert(id, vec!["text/plain;charset=utf-8".into(), "text/uri-list".into()]);
+        id
+    }
+
+    /// Answers the next request for data with `text` after `after`.
+    fn answer(f: &Fake, after: Duration, text: &'static str) -> std::thread::JoinHandle<()> {
+        let fds = f.fds.clone();
+        std::thread::spawn(move || {
+            let mut to = loop {
+                if let Some(fd) = fds.lock().unwrap().pop() {
+                    break File::from(fd);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            to.write_all(&text.as_bytes()[..1]).unwrap();
+            std::thread::sleep(after);
+            to.write_all(&text.as_bytes()[1..]).unwrap();
+        })
+    }
+
+    #[test]
+    fn a_paste_from_a_slow_application_does_not_hold_the_interface() {
+        let mut f = Fake::start(false);
+        f.wl.selection_offer = Some(offer(&mut f));
+        let quick = answer(&f, Duration::ZERO, "at once");
+        assert_eq!(f.wl.clipboard_paste(3).as_deref(), Some("at once"));
+        quick.join().unwrap();
+
+        let slow = answer(&f, Duration::from_millis(400), "at last");
+        let t = Instant::now();
+        assert_eq!(f.wl.clipboard_paste(3), None);
+        assert!(t.elapsed() < Duration::from_millis(200), "held for {:?}", t.elapsed());
+        slow.join().unwrap();
+        let ev = f.events();
+        assert!(matches!(&ev[..], [.., PlatformEvent::Ime(3, ImeEvent::Commit(s))] if s == "at last"), "{ev:?}");
+    }
+
+    #[test]
+    fn a_drop_from_a_slow_application_does_not_hold_the_interface() {
+        let mut f = Fake::start(false);
+        f.wl.g.data_manager_v = 3;
+        let id = offer(&mut f);
+        f.wl.drag_in = Some(DragIn { offer: id, serial: 1, win: 3, pos: Point::new(4.0, 5.0), choice: Some((DragKind::Files, "text/uri-list")), accepted: true });
+        let slow = answer(&f, Duration::from_millis(400), "file:///tmp/a\r\n");
+        let t = Instant::now();
+        f.wl.drop_in();
+        assert!(t.elapsed() < Duration::from_millis(200), "held for {:?}", t.elapsed());
+        f.wl.wait(Some(Duration::from_millis(5)), &mut Vec::new()).unwrap();
+        assert!(!f.requests("").iter().any(|r| r.0 == 3), "the source must keep the data until it is read");
+        slow.join().unwrap();
+        let ev = f.events();
+        assert!(matches!(&ev[..], [.., PlatformEvent::Drop(3, _, DragData::Files(l))] if l.len() == 1), "{ev:?}");
+        assert!(f.wl.offer_mimes.is_empty(), "the offer is done with");
     }
 
     #[test]

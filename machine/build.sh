@@ -11,7 +11,7 @@
 # On a PC:  copy it to a FAT-formatted USB stick as EFI/BOOT/BOOTX64.EFI
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-linux=$1 program=$(realpath "$2") fonts=$(realpath "$3") out=$(realpath "$4")
+linux=$(realpath "$1") program=$(realpath "$2") fonts=$(realpath "$3") out=$(realpath "$4")
 build=${BUILD:-$linux/build-wisp}
 mkdir -p "$build"
 

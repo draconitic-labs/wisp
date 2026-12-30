@@ -160,7 +160,7 @@ emoji font.
 `platform::Backend` is the porting surface: create and destroy windows,
 present a buffer with damage, wait for events, request a frame callback,
 the clipboard and cursors, the input method's state, drags, and the
-accessibility tree. There are five implementations:
+accessibility tree. There are seven implementations:
 
 - **Wayland** (`linux/wayland.rs`) speaks the wire protocol over the Unix
   socket and passes file descriptors with `SCM_RIGHTS`. Buffers are `memfd`
@@ -191,11 +191,30 @@ accessibility tree. There are five implementations:
   Core Graphics image. Input methods and dead keys arrive through
   `NSTextInputClient`, drags through the view's dragging methods
   (`dnd.rs`), and the clipboard is the general pasteboard.
+- **Web pages** (`web/mod.rs`) are built for `wasm32-wasip1`, so the program
+  is an ordinary one: WASI gives it a clock, an environment and files, and
+  a dozen imported functions give it windows. A page cannot wait inside a
+  call, so the loop is turned inside out: `run` sets the app up and returns,
+  and the page calls `wisp_turn` when something happened or the time it last
+  returned has passed. A window is a canvas, and only changed rectangles are
+  converted and handed over. `web/wasi.js`, `wisp.js` and `page.js` are the
+  page's half.
+- **Bare screens** (`linux/kms.rs`) use the kernel's display interface
+  directly: `linux/drm.rs` finds the monitor and its mode and flips between
+  two dumb buffers, and `linux/evdev.rs` reads the input devices, including
+  multi-touch. The first window fills the screen, and others are composed
+  over it with wisp's own frame. When the program is process 1 it mounts
+  `/dev` for itself, and quitting switches the machine off.
 - **Headless** (`platform/headless.rs`) keeps windows in memory. The
   `Headless` driver uses it for tests and offscreen rendering.
 
 When `WAYLAND_DISPLAY` is set, wisp uses Wayland and falls back to X11 if
-that fails.
+that fails. With neither, it takes the bare screen.
+
+Wayland, web pages and bare screens report raw fingers. `platform/touch.rs`
+turns them into the pointer the widgets know: a tap is a click, a finger
+moving up or down scrolls and lets go with its speed, and one that moves
+sideways, or rests before it moves, holds the button down.
 
 ### Accessibility
 
@@ -245,7 +264,9 @@ file in the file manager (`reveal`). The calls block, so apps run them with
 
 On Linux, calls that std does not wrap (`sendmsg`/`recvmsg` with file
 descriptors, `mmap`, `memfd_create`, `poll`, `pipe2`) are declared and used
-in `linux/sys.rs` behind safe wrappers. On Windows and macOS every call into
+in `linux/sys.rs` behind safe wrappers. The display and input `ioctl`s are in
+`linux/drm.rs` and `linux/evdev.rs`, and the page's functions in
+`web/mod.rs`. On Windows and macOS every call into
 the system is foreign, so `unsafe` is spread through those backends: the
 Win32 declarations sit in `windows/sys.rs` behind safe wrappers where they
 can be, COM interfaces are vtables of functions wisp implements, and every

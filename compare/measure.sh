@@ -3,8 +3,8 @@
 set -eu
 app=$1; cd "$(dirname "$0")/$app"; out=../out; mkdir -p $out
 if [ "$app" = electron ]; then
-  npm install --no-audit --no-fund --allow-scripts=electron >/dev/null
-  node node_modules/electron/install.js || true
+  npm install --no-audit --no-fund --ignore-scripts >/dev/null
+  node node_modules/electron/install.js
   crates=$(ls node_modules | grep -vc '^\.'); seconds=- ; cpu=-
   size=$(du -sb node_modules/electron/dist | cut -f1); libs=-
   run=(node_modules/electron/dist/electron --no-sandbox .)

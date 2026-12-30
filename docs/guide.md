@@ -19,7 +19,7 @@ The questions that come up first, in the order they usually do.
 ## How do I start?
 
 ```sh
-cargo install --git https://github.com/draconitic-labs/wisp
+cargo install --git https://github.com/draconitic-labs/wisp --tag v0.1.0
 cargo wisp new hello
 cd hello
 cargo run
@@ -31,7 +31,7 @@ a package you already have:
 
 ```toml
 [dependencies]
-wisp = { package = "wisp-gui", git = "https://github.com/draconitic-labs/wisp" }
+wisp = { package = "wisp-gui", git = "https://github.com/draconitic-labs/wisp", tag = "v0.1.0" }
 ```
 
 ## How does an app fit together?

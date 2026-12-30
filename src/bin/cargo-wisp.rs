@@ -69,7 +69,7 @@ fn new(path: &str) -> io::Result<()> {
     if dir.exists() {
         return Err(failed(format!("{} already exists", dir.display())));
     }
-    let fill = |text: &str| text.replace("{name}", name);
+    let fill = |text: &str| text.replace("{name}", name).replace("{wisp}", env!("CARGO_PKG_VERSION"));
     let files = [
         ("Cargo.toml", fill(include_str!("../../template/Cargo.toml.in"))),
         ("src/main.rs", include_str!("../../template/src/main.rs").into()),

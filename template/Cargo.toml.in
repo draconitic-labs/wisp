@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-wisp = { package = "wisp-gui", git = "https://github.com/draconitic-labs/wisp" }
+wisp = { package = "wisp-gui", git = "https://github.com/draconitic-labs/wisp", tag = "v{wisp}" }
 
 [profile.release]
 lto = true

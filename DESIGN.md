@@ -14,7 +14,7 @@ that choice led to a decision in wisp:
 
 | Cost | Where it comes from | What wisp does instead |
 |---|---|---|
-| Large downloads and memory use | Electron ships a browser engine and a JavaScript runtime with every app and runs several processes. Tauri's binaries are small, but the WebView is still a browser engine in memory. | No engine. One process draws its own pixels. The counter example is a 1.3 MiB binary and uses about 11 MiB of memory, mostly window buffers. |
+| Large downloads and memory use | Electron ships a browser engine and a JavaScript runtime with every app and runs several processes. Tauri's binaries are small, but the WebView is still a browser engine in memory. | No engine. One process draws its own pixels. The counter example is a 1.5 MiB binary and uses about 11 MiB of memory, mostly window buffers. |
 | Two languages and a bridge | UI code runs in JavaScript. Native work runs in Node (Electron) or Rust (Tauri), and every call between the two sides is serialized IPC. | One language and one address space. The UI is a Rust function of app state, and events are values of the app's own `enum`. Nothing is serialized. |
 | Rendering differs between machines | Tauri renders with whichever WebView version each user has, so CSS support and bugs vary by OS and update level. | wisp brings its own rasterizer, font parser and layout. Given the same fonts, the pixels are the same everywhere, which is also why the tests can compare pixels. |
 | Big dependency trees | An Electron app pulls in an npm tree. A Tauri app compiles hundreds of crates. | `[dependencies]` is empty. Every line that runs is in this repository. |

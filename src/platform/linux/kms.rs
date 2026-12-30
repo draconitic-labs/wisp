@@ -473,7 +473,7 @@ impl Kms {
         let key = sym.map_or(Key::Unknown(code), keys::keysym_to_key);
         // The way out when there is no desktop to close the app from.
         if mods.ctrl && mods.alt && key == Key::Backspace {
-            self.events.extend(self.windows.first().map(|w| PlatformEvent::CloseRequested(w.handle)));
+            self.events.extend(self.windows.iter().rev().map(|w| PlatformEvent::CloseRequested(w.handle)));
             return;
         }
         if let Some(w) = self.focus {

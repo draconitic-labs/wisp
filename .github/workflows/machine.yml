@@ -1,0 +1,50 @@
+# One wisp program and a Linux kernel in one file, started and used in QEMU.
+name: Machine
+on:
+  push:
+    branches: [main]
+    paths: [machine/**, ci/machine.py, src/platform/linux/**, examples/roaster.rs, .github/workflows/machine.yml]
+  pull_request:
+    paths: [machine/**, ci/machine.py, src/platform/linux/**, examples/roaster.rs, .github/workflows/machine.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LINUX: "6.18.71"
+  LINUX_SHA256: d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
+jobs:
+  machine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The kernel's source
+        run: |
+          curl -fsSLO https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$LINUX.tar.xz
+          echo "$LINUX_SHA256  linux-$LINUX.tar.xz" | sha256sum -c
+          tar xf linux-$LINUX.tar.xz
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq qemu-system-x86 ovmf mtools libelf-dev bc flex bison zstd > /dev/null
+          sudo chmod 666 /dev/kvm
+      - name: Programs
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          RUSTFLAGS="--remap-path-prefix=$HOME=." cargo build --release --target x86_64-unknown-linux-musl --example roaster --example todo
+      - name: Machines
+        run: |
+          set -o pipefail
+          mkdir out
+          for p in roaster todo; do
+            machine/build.sh linux-$LINUX target/x86_64-unknown-linux-musl/release/examples/$p fonts out/$p.efi 2>&1 | tail -3
+          done
+          cp linux-$LINUX/build-wisp/.config out/kernel.config
+          ! grep -qa "$HOME" out/roaster.efi
+      - name: Use them
+        run: python3 ci/machine.py out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: { name: machine, path: out }

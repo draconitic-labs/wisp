@@ -122,9 +122,9 @@ class Stage {
 
   // In a page with more than the program on it, the wheel and a finger
   // scroll the page until the program has been clicked.
-  get busy() { return !this.leaves && (this.into === document.body || document.activeElement === this.keys); }
-  takesWheel() { return this.busy; }
-  gestures() { for (const w of this.windows) w.canvas.style.touchAction = this.busy ? 'none' : 'pan-y'; }
+  get engaged() { return !this.leaves && (this.into === document.body || document.activeElement === this.keys); }
+  takesWheel() { return this.engaged; }
+  gestures() { for (const w of this.windows) w.canvas.style.touchAction = this.engaged ? 'none' : 'pan-y'; }
 
   // What Program asks of its host.
   openWindow(w) {
@@ -143,7 +143,7 @@ class Stage {
       w.resize(width, height);
     }
     // A finger may turn out to be scrolling the page (then it never lifts here).
-    c.addEventListener('pointerdown', (e) => { w.pressed = e; if (this.busy || e.pointerType !== 'touch') this.raise(w); }, true);
+    c.addEventListener('pointerdown', (e) => { w.pressed = e; if (this.engaged || e.pointerType !== 'touch') this.raise(w); }, true);
     c.addEventListener('pointerup', () => this.raise(w), true);
     // The canvas would take the keyboard from the hidden field.
     c.addEventListener('mousedown', (e) => e.preventDefault());

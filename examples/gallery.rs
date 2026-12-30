@@ -139,7 +139,7 @@ impl App for Gallery {
     }
 }
 
-fn main() {
+pub fn main() {
     let app = Gallery { name: String::new(), notes: String::new(), volume: 40.0, flags: [true, false, false], choice: 1, count: 0, dark: false, submitted: None };
     let opts = WindowOptions::new("Wisp gallery").size(980.0, 760.0).app_id("wisp-gallery");
     let args: Vec<String> = std::env::args().collect();

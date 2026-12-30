@@ -189,7 +189,7 @@ impl App for Todo {
     }
 }
 
-fn main() -> std::io::Result<()> {
+pub fn main() -> std::io::Result<()> {
     let app = Todo { draft: String::new(), items: Vec::new(), filter: Filter::All, status: None, status_seq: 0, about: None, dark: false };
     wisp::run(app, WindowOptions::new("Todo").size(480.0, 560.0).min_size(320.0, 300.0).app_id("wisp-todo"))
 }

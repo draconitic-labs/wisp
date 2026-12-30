@@ -28,6 +28,6 @@ impl App for Counter {
     }
 }
 
-fn main() -> std::io::Result<()> {
+pub fn main() -> std::io::Result<()> {
     wisp::run(Counter(0), WindowOptions::new("Counter").size(320.0, 240.0))
 }

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wisp in a page</title>
+<style>body{margin:0;background:#334}canvas{display:block;position:absolute;outline:0}</style>
+<script type="module">
+import { Files } from './wasi.js';
+import { Program } from './wisp.js';
+const q = new URLSearchParams(location.search);
+const files = new Files();
+const [fonts, wasm] = await Promise.all([fetch(q.get('files') ?? 'fonts.bin').then(r => r.arrayBuffer()), fetch(q.get('program') ?? 'examples.wasm').then(r => r.arrayBuffer())]);
+files.unpack(fonts);
+let front = null;
+const host = {
+  openWindow(w) {
+    document.body.append(w.canvas);
+    w.resize(w.options.w, w.options.h);
+    front?.focus(false); front = w; w.focus(true);
+    w.canvas.addEventListener('pointerdown', () => { front?.focus(false); front = w; w.focus(true); });
+  },
+  closeWindow(w) { w.canvas.remove(); },
+};
+addEventListener('keydown', (e) => { if (front?.key(e)) e.preventDefault(); });
+window.program = await Program.start({ module: await WebAssembly.compile(wasm), files, start: q.get('start') ?? 'start_gallery', host, env: { HOME: '/home/me' } });
+document.title = 'ready';
+</script>

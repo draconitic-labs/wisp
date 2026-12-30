@@ -7,7 +7,7 @@ shows.
 
 `measure.sh APP` builds one from nothing and prints how many crates it
 compiles, how long that takes, how big the program is, and its memory (the
-proportional set size of all its processes, eight seconds after it starts).
+proportional set size of all its processes, fifteen seconds after it starts).
 The workflow `compare.yml` does this for each on a fresh GitHub runner under
 Xvfb, and keeps the crate lists and a screenshot of each window.
 

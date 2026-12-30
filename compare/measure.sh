@@ -18,8 +18,9 @@ else
   run=(target/release/todo-$app)
 fi
 "${run[@]}" >$out/$app.log 2>&1 & pid=$!
-sleep 8
-import -window root $out/$app.png || true
+sleep 15
+import -window root $out/$app.png
+[ "$(magick $out/$app.png -unique-colors -format %w info: 2>/dev/null || convert $out/$app.png -unique-colors -format %w info:)" -gt 8 ] || { echo "$app showed no window"; cat $out/$app.log; exit 1; }
 tree() { echo "$1"; for c in $(pgrep -P "$1"); do tree "$c"; done; }
 kb=0; n=0; for p in $(tree $pid); do v=$(awk '/^Pss:/{print $2}' /proc/$p/smaps_rollup 2>/dev/null || echo 0); kb=$((kb+${v:-0})); n=$((n+1)); done
 kill $pid 2>/dev/null || true
